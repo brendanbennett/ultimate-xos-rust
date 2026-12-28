@@ -21,7 +21,6 @@ use tch::Device;
 use game::XOGame;
 use policies::{RandomAgent, XONNAgent};
 
-const DEVICE: Device = Device::Cpu;
 const CHECKPOINT: &str = "best.ot";
 
 const DEFAULT_ITERATIONS: usize = 20;
@@ -50,6 +49,18 @@ const EVALUATION: EvaluationConfig = EvaluationConfig {
     openings_per_thread: 8,
 };
 
+/// Networks are trained on a GPU if there is one. Games are always played on the CPU,
+/// where evaluating this small network is quicker.
+fn training_device() -> Device {
+    if tch::Cuda::is_available() {
+        Device::Cuda(0)
+    } else if tch::utils::has_mps() {
+        Device::Mps
+    } else {
+        Device::Cpu
+    }
+}
+
 fn n_threads() -> usize {
     // Leave a couple of cores free for everything else
     std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1))
@@ -59,17 +70,17 @@ fn random_agent() -> RandomAgent<StdRng> {
     RandomAgent { rng: StdRng::from_entropy() }
 }
 
-/// Makes an independent copy of the network in `vs`, which can go to another thread.
+/// Makes a copy of the network in `vs` to play with, which can go to another thread.
 fn copy_agent(vs: &nn::VarStore) -> XONNAgent {
-    let mut copy = nn::VarStore::new(vs.device());
+    let mut copy = nn::VarStore::new(Device::Cpu);
     let agent = XONNAgent::new(&copy);
     copy.copy(vs).expect("Copying the network failed");
     agent
 }
 
-fn to_training_data(games: ReplayBuffer<XOGame, 81>) -> ReplayBufferTensorData {
+fn to_training_data(games: ReplayBuffer<XOGame, 81>, device: Device) -> ReplayBufferTensorData {
     let mut data: ReplayBufferTensorData = games.augmented().into();
-    data.to_device(DEVICE);
+    data.to_device(device);
     data
 }
 
@@ -77,10 +88,11 @@ fn to_training_data(games: ReplayBuffer<XOGame, 81>) -> ReplayBufferTensorData {
 /// positions from one game (and their augmented copies) never end up on both sides.
 fn generate_data<A: Agent<XOGame, 81> + Send>(
     agents: &mut [A],
+    device: Device,
 ) -> (ReplayBufferTensorData, ReplayBufferTensorData) {
     (
-        to_training_data(self_play(agents, TRAIN_GAMES, &SELF_PLAY)),
-        to_training_data(self_play(agents, TEST_GAMES, &SELF_PLAY)),
+        to_training_data(self_play(agents, TRAIN_GAMES, &SELF_PLAY), device),
+        to_training_data(self_play(agents, TEST_GAMES, &SELF_PLAY), device),
     )
 }
 
@@ -97,9 +109,11 @@ fn main() {
     // Games run in parallel instead, so keep each network evaluation on one thread
     tch::set_num_threads(1);
 
-    let mut current_vs = nn::VarStore::new(DEVICE);
+    let device = training_device();
+    println!("Training on {device:?}");
+    let mut current_vs = nn::VarStore::new(device);
     let current = XONNAgent::new(&current_vs);
-    let mut best_vs = nn::VarStore::new(DEVICE);
+    let mut best_vs = nn::VarStore::new(Device::Cpu);
     let _best = XONNAgent::new(&best_vs); // creates the variables in best_vs
 
     let resuming = Path::new(CHECKPOINT).exists();
@@ -120,10 +134,10 @@ fn main() {
         // A new network knows nothing, so the first games come from the random agent
         let (train_data, test_data) = if iteration == 1 && !resuming {
             let mut agents: Vec<_> = (0..n_threads()).map(|_| random_agent()).collect();
-            generate_data(&mut agents)
+            generate_data(&mut agents, device)
         } else {
             let mut agents: Vec<_> = (0..n_threads()).map(|_| copy_agent(&best_vs)).collect();
-            generate_data(&mut agents)
+            generate_data(&mut agents, device)
         };
         window.push_back(train_data);
         if window.len() > WINDOW {
@@ -260,18 +274,17 @@ fn test_exploration_varies_games() {
 
 #[test]
 fn test_training_updates_the_agent_in_place() {
-    let vs = nn::VarStore::new(Device::Cpu);
-    let mut agent = XONNAgent::new(&vs);
+    let vs = nn::VarStore::new(training_device());
+    let agent = XONNAgent::new(&vs);
     let mut before = copy_agent(&vs);
     let game = XOGame::default();
-    assert_eq!(agent.eval_game(&game), before.eval_game(&game));
 
     let config = SelfPlayConfig { search_steps: 10, ..SELF_PLAY };
-    let data = to_training_data(self_play(&mut [random_agent()], 1, &config));
+    let data = to_training_data(self_play(&mut [random_agent()], 1, &config), training_device());
     let mut opt = nn::Adam::default().build(&vs, 1e-3).unwrap();
     train_on_replay::<XONNAgent, XOGame, 81>(&agent, &mut opt, &data, &data, 32, 1);
 
-    assert_ne!(agent.eval_game(&game), before.eval_game(&game));
+    assert_ne!(copy_agent(&vs).eval_game(&game), before.eval_game(&game));
     assert_eq!(vs.len(), 8, "training should not add variables");
 }
 
@@ -372,5 +385,36 @@ fn test_self_play_games_are_complete() {
             assert_eq!(replay.values[j], sign * last);
             assert!((replay.policies[j].iter().sum::<f32>() - 1.0).abs() < 1e-4);
         }
+    }
+}
+
+#[test]
+fn test_training_device_matches_cpu() {
+    // Trains the same network on the same data on both devices. Trivial without a GPU.
+    let config = SelfPlayConfig { search_steps: 10, ..SELF_PLAY };
+    let replay = self_play(&mut [random_agent()], 2, &config);
+    let start = nn::VarStore::new(Device::Cpu);
+    let _agent = XONNAgent::new(&start);
+    let game = XOGame::default();
+
+    let mut results = [Device::Cpu, training_device()].map(|device| {
+        let data = to_training_data(replay.clone(), device);
+        let mut vs = nn::VarStore::new(device);
+        let agent = XONNAgent::new(&vs);
+        vs.copy(&start).unwrap();
+        // One step on the whole set without dropout, so nothing is random
+        let mut opt = nn::Adam::default().build(&vs, 1e-3).unwrap();
+        let (log_policy, value) = agent.forward(&data.features, false);
+        let targets = data.policy_value.split_with_sizes([81, 1], -1);
+        let loss = log_policy.kl_div(&targets[0], tch::Reduction::Sum, false) / data.len() as f64
+            + value.mse_loss(&targets[1], tch::Reduction::Mean);
+        opt.backward_step(&loss);
+        copy_agent(&vs)
+    });
+    let (policy1, value1) = results[0].eval_game(&game);
+    let (policy2, value2) = results[1].eval_game(&game);
+    assert!((value1 - value2).abs() < 1e-3, "{value1} {value2}");
+    for (a, b) in policy1.iter().zip(policy2.iter()) {
+        assert!((a - b).abs() < 1e-3);
     }
 }

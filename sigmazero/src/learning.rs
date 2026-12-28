@@ -6,8 +6,23 @@ use crate::{
     policy::NNAgent,
 };
 use indicatif::{ProgressBar, ProgressStyle};
-use itertools::Itertools;
-use tch::nn::Optimizer;
+use tch::{nn::Optimizer, Kind, Tensor};
+
+/// Policy and value losses for a batch, averaged over its positions.
+fn batch_losses<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
+    nn_agent: &A,
+    features: &Tensor,
+    policy_values: &Tensor,
+    train: bool,
+) -> (Tensor, Tensor) {
+    let targets = policy_values.split_with_sizes(&[N as i64, 1], -1);
+    let (log_policy_est, value_est) = nn_agent.forward(features, train);
+    // KL-divergence for prob distributions
+    let policy_loss = log_policy_est.kl_div(&targets[0], tch::Reduction::Sum, false)
+        / features.size()[0] as f64;
+    let value_loss = value_est.mse_loss(&targets[1], tch::Reduction::Mean);
+    (policy_loss, value_loss)
+}
 
 /// Trains `nn_agent` in place, so calling this again carries on from where it left off.
 /// `opt` must have been built from the agent's VarStore.
@@ -37,37 +52,28 @@ pub fn train_on_replay<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
     println!("Training for {} epochs on {} batches of {}...", epochs, train_batches, batch_size);
     let start = Instant::now();
     let mut losses = String::new();
+    let zero = || Tensor::zeros([], (Kind::Float, device));
     for _ in 0..epochs {
         progress_bar.inc(1);
-        let mut total_epoch_loss: [f64; 2] = [0.0, 0.0];
+        // Summed on the device and only read once per epoch, as reading a value makes
+        // a GPU finish all its queued work
+        let mut train_loss = [zero(), zero()];
         let mut train_data_iterator = tch::data::Iter2::new(
             &train_data.features,
             &train_data.policy_value,
             batch_size as i64,
         );
+        // Needed even though the data is already there: Iter2 moves it to the CPU otherwise
         train_data_iterator.to_device(device);
         train_data_iterator.shuffle();
         for (features, policy_values) in train_data_iterator {
-            let mut pv_split = policy_values.split_with_sizes(&[81, 1], -1);
-            let value_target = pv_split.pop().unwrap();
-            let policy_target = pv_split.pop().unwrap();
-            let (log_policy_est, value_est) = nn_agent.forward(&features, true);
-
-            let value_loss = value_est.mse_loss(&value_target, tch::Reduction::Mean);
-            // KL-divergence for prob distributions
-            let policy_loss = log_policy_est
-                .kl_div(&policy_target, tch::Reduction::Sum, false)
-                / features.size()[0] as f64;
-
-            total_epoch_loss[0] += policy_loss.double_value(&[]) as f64;
-            total_epoch_loss[1] += value_loss.double_value(&[]) as f64;
-
-            let loss = value_loss + policy_loss;
-
-            opt.backward_step(&loss);
+            let (policy_loss, value_loss) = batch_losses(nn_agent, &features, &policy_values, true);
+            train_loss[0] += policy_loss.detach();
+            train_loss[1] += value_loss.detach();
+            opt.backward_step(&(value_loss + policy_loss));
         }
 
-        let mut total_epoch_loss_test: [f64; 2] = [0.0, 0.0];
+        let mut test_loss = [zero(), zero()];
         let mut test_data_iterator = tch::data::Iter2::new(
             &test_data.features,
             &test_data.policy_value,
@@ -75,28 +81,18 @@ pub fn train_on_replay<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
         );
         test_data_iterator.to_device(device);
         test_data_iterator.return_smaller_last_batch();
-        test_data_iterator.shuffle();
         for (features, policy_values) in test_data_iterator {
-            let mut pv_split = policy_values.split_with_sizes(&[81, 1], -1);
-            let value_target = pv_split.pop().unwrap();
-            let policy_target = pv_split.pop().unwrap();
-            let (log_policy_est, value_est) = tch::no_grad(|| nn_agent.forward(&features, false));
-
-            let value_loss = value_est.mse_loss(&value_target, tch::Reduction::Mean);
-            // KL-divergence for prob distributions
-            let policy_loss = log_policy_est
-                .kl_div(&policy_target, tch::Reduction::Sum, false)
-                / features.size()[0] as f64;
-
-            total_epoch_loss_test[0] += policy_loss.double_value(&[]) as f64;
-            total_epoch_loss_test[1] += value_loss.double_value(&[]) as f64;
+            let (policy_loss, value_loss) =
+                tch::no_grad(|| batch_losses(nn_agent, &features, &policy_values, false));
+            test_loss[0] += policy_loss;
+            test_loss[1] += value_loss;
         }
         losses = format!(
             "Train - Policy loss: {:.4e}, Value loss: {:.4e} | Test - Policy loss: {:.4e}, Value loss: {:.4e}",
-            total_epoch_loss[0] / (train_batches as f64),
-            total_epoch_loss[1] / (train_batches as f64),
-            total_epoch_loss_test[0] / (test_batches as f64),
-            total_epoch_loss_test[1] / (test_batches as f64),
+            train_loss[0].double_value(&[]) / (train_batches as f64),
+            train_loss[1].double_value(&[]) / (train_batches as f64),
+            test_loss[0].double_value(&[]) / (test_batches as f64),
+            test_loss[1].double_value(&[]) / (test_batches as f64),
         );
         progress_bar.set_message(losses.clone());
     }
