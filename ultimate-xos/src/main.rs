@@ -26,12 +26,12 @@ const CHECKPOINT: &str = "best.ot";
 
 const DEFAULT_ITERATIONS: usize = 20;
 /// Games per iteration to train on, and extra ones to measure the test loss with
-const TRAIN_GAMES: usize = 400;
+const TRAIN_GAMES: usize = 800;
 const TEST_GAMES: usize = 40;
 /// Train on the games from this many of the latest iterations
 const WINDOW: usize = 5;
 const BATCH_SIZE: usize = 256;
-const EPOCHS: usize = 2;
+const EPOCHS: usize = 1;
 const LEARNING_RATE: f64 = 1e-3;
 /// Score the new network needs against the best one to replace it
 const PROMOTION_SCORE: f32 = 0.55;
