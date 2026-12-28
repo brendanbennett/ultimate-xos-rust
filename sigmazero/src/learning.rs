@@ -11,22 +11,23 @@ use tch::nn::{self, OptimizerConfig, VarStore};
 
 pub fn train_on_replay<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
     vs: &VarStore,
-    replay_data: &ReplayBufferTensorData,
+    train_data: &ReplayBufferTensorData,
+    test_data: &ReplayBufferTensorData,
     batch_size: usize,
     epochs: usize,
-    train_fraction: f32,
 ) {
     // Start training NN
     let mut nn_agent = A::new(&vs);
     let device= vs.device();
-    if device != replay_data.device() {
-        panic!("Agent device ({:?}) and replay device ({:?}) mismatch.", device, replay_data.device());
+    for data in [train_data, test_data] {
+        if device != data.device() {
+            panic!("Agent device ({:?}) and replay device ({:?}) mismatch.", device, data.device());
+        }
     }
     let mut opt = nn::Adam::default()
         .build(&vs, 1e-3)
         .expect("Optimiser initialisation failed!");
 
-    let (train_data, test_data) = replay_data.random_split(train_fraction);
     let progress_bar = ProgressBar::new(epochs as u64);
     progress_bar.set_style(
         ProgressStyle::with_template("{msg}\n[{elapsed_precise}] {bar:40} {pos}/{len} epochs")
@@ -61,18 +62,18 @@ pub fn train_on_replay<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
             let mut pv_split = policy_values.split_with_sizes(&[81, 1], -1);
             let value_target = pv_split.pop().unwrap();
             let policy_target = pv_split.pop().unwrap();
-            let (policy_est, value_est) = nn_agent.forward(&features, true);
+            let (log_policy_est, value_est) = nn_agent.forward(&features, true);
 
             let value_loss = value_est.mse_loss(&value_target, tch::Reduction::Mean);
             // KL-divergence for prob distributions
-            let policy_loss = policy_est
-                .log()
-                .kl_div(&policy_target, tch::Reduction::Mean, false);
+            let policy_loss = log_policy_est
+                .kl_div(&policy_target, tch::Reduction::Sum, false)
+                / features.size()[0] as f64;
 
             total_epoch_loss[0] += policy_loss.double_value(&[]) as f64;
             total_epoch_loss[1] += value_loss.double_value(&[]) as f64;
 
-            let loss = value_loss * policy_loss;
+            let loss = value_loss + policy_loss;
 
             opt.backward_step(&loss);
         }
@@ -90,13 +91,13 @@ pub fn train_on_replay<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
             let mut pv_split = policy_values.split_with_sizes(&[81, 1], -1);
             let value_target = pv_split.pop().unwrap();
             let policy_target = pv_split.pop().unwrap();
-            let (policy_est, value_est) = tch::no_grad(|| nn_agent.forward(&features, false));
+            let (log_policy_est, value_est) = tch::no_grad(|| nn_agent.forward(&features, false));
 
             let value_loss = value_est.mse_loss(&value_target, tch::Reduction::Mean);
             // KL-divergence for prob distributions
-            let policy_loss = policy_est
-                .log()
-                .kl_div(&policy_target, tch::Reduction::Mean, false);
+            let policy_loss = log_policy_est
+                .kl_div(&policy_target, tch::Reduction::Sum, false)
+                / features.size()[0] as f64;
 
             total_epoch_loss_test[0] += policy_loss.double_value(&[]) as f64;
             total_epoch_loss_test[1] += value_loss.double_value(&[]) as f64;

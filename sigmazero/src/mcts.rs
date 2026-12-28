@@ -109,7 +109,9 @@ impl<'a, G: Game<N>, A: Agent<G, N>, const N: usize> MCTS<'a, G, A, N> {
                 leaf_node.append(child_node);
             }
 
-            return value;
+            // The agent scores the position for the player to move, but a node's value
+            // belongs to the player who moved into it (as in the terminal case above).
+            return -value;
         }
     }
 

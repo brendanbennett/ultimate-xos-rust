@@ -89,5 +89,6 @@ pub trait Agent<G: Game<N>, const N: usize> {
 
 pub trait NNAgent<G: Game<N>, const N:usize>: Agent<G, N> {
     fn new(vs: &nn::VarStore) -> Self;
+    /// Returns (log policy, value in [-1, 1] for the player to move).
     fn forward(&self, xs: &Tensor, train: bool) -> (Tensor, Tensor);
 }

@@ -63,9 +63,9 @@ impl NNAgent<XOGame, 81> for XONNAgent {
             .apply(&self.fc3);
 
         let mut ts = xs.split_with_sizes(&[81, 1], -1);
-        let value_logits = ts.pop().unwrap();
-        let policy_logits = ts.pop().unwrap().softmax(-1, tch::Kind::Float);
-        (policy_logits, value_logits)
+        let value = ts.pop().unwrap().tanh();
+        let log_policy = ts.pop().unwrap().log_softmax(-1, tch::Kind::Float);
+        (log_policy, value)
     }
 }
 
@@ -76,10 +76,9 @@ impl Agent<XOGame, 81> for XONNAgent {
     }
 
     fn eval_features(&mut self, features: &Tensor) -> (RawPolicy<81>, f32) {
-        let (policy_logits, value_logits) = self.forward(&features.unsqueeze(0), false); // Reshape into a singleton batch
-        // println!("policy logits: {}", policy_logits);
-        let policy: Vec<f32> = policy_logits.get(0).try_into().expect("Policy conversion from tensor to vec failed!");
-        let value = f32::try_from(value_logits.softmax(-1, None)).expect("Value cast into f32 failed!");
+        let (log_policy, value) = self.forward(&features.unsqueeze(0), false); // Reshape into a singleton batch
+        let policy: Vec<f32> = log_policy.exp().get(0).try_into().expect("Policy conversion from tensor to vec failed!");
+        let value = f32::try_from(value).expect("Value cast into f32 failed!");
         assert_eq!(policy.len(), 81);
         let policy_arr: [f32; 81] = policy.try_into().expect("Policy conversion from vec to array failed!");
 
