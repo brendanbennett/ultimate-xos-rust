@@ -77,47 +77,49 @@ pub enum GameNodeState {
 
 type MCTSTree<G, const N: usize> = Tree<GameNode<G, N>>;
 
-pub struct MCTS<'a, G: Game<N>, A: Agent<G, N>, const N: usize> {
+pub struct MCTS<G: Game<N>, const N: usize> {
     tree: MCTSTree<G, N>,
     c_puct: f32,
-    agent: &'a mut A,
 }
 
-impl<'a, G: Game<N>, A: Agent<G, N>, const N: usize> MCTS<'a, G, A, N> {
-    pub fn expand(&mut self, leaf_node_id: NodeId) -> f32 {
-        let mut leaf_node: NodeMut<'_, GameNode<G, N>> = self.tree.get_mut(leaf_node_id).unwrap();
-        if leaf_node.value().is_terminal() {
-            leaf_node.value().node_state = GameNodeState::Expanded { is_terminal: true };
-
-            let status = leaf_node.value().game_state.status();
-            // Because can only win on your own move
-            return status.into();
-        } else {
-            if leaf_node.has_children() {
-                panic!("leaf node already has children! (Probably already expanded)")
-            };
-            leaf_node.value().node_state = GameNodeState::Expanded { is_terminal: false };
-
-            let (policy, value) = tch::no_grad(|| self.agent.eval_game(&leaf_node.value().game_state));
-
-            for (valid_move, prior_prob) in policy.mask_policy(&leaf_node.value().game_state) {
-                let mut child_state = leaf_node.value().game_state;
-                _ = child_state.take_turn(&valid_move);
-                // init node, evaluate children an take mean of values as action value
-                let child_node = GameNode::new(
-                    prior_prob,
-                    child_state,
-                    GameNodeState::NotExpanded,
-                    Some(valid_move),
-                );
-
-                leaf_node.append(child_node);
-            }
-
-            // The agent scores the position for the player to move, but a node's value
-            // belongs to the player who moved into it (as in the terminal case above).
-            return -value;
+impl<G: Game<N>, const N: usize> MCTS<G, N> {
+    /// If the leaf ends the game, marks it as expanded and returns its value.
+    fn expand_terminal(&mut self, leaf_node_id: NodeId) -> Option<f32> {
+        let mut leaf_node = self.tree.get_mut(leaf_node_id).unwrap();
+        if !leaf_node.value().is_terminal() {
+            return None;
         }
+        leaf_node.value().node_state = GameNodeState::Expanded { is_terminal: true };
+        // Because can only win on your own move
+        Some(leaf_node.value().game_state.status().into())
+    }
+
+    /// Adds the leaf's children, given the agent's evaluation of the leaf. Returns the
+    /// value to back up.
+    pub fn expand(&mut self, leaf_node_id: NodeId, policy: &RawPolicy<N>, value: f32) -> f32 {
+        let mut leaf_node: NodeMut<'_, GameNode<G, N>> = self.tree.get_mut(leaf_node_id).unwrap();
+        if leaf_node.has_children() {
+            panic!("leaf node already has children! (Probably already expanded)")
+        };
+        leaf_node.value().node_state = GameNodeState::Expanded { is_terminal: false };
+
+        let game_state = leaf_node.value().game_state;
+        for (valid_move, prior_prob) in policy.mask_policy(&game_state) {
+            let mut child_state = game_state;
+            _ = child_state.take_turn(&valid_move);
+            let child_node = GameNode::new(
+                prior_prob,
+                child_state,
+                GameNodeState::NotExpanded,
+                Some(valid_move),
+            );
+
+            leaf_node.append(child_node);
+        }
+
+        // The agent scores the position for the player to move, but a node's value
+        // belongs to the player who moved into it (as for terminal nodes).
+        -value
     }
 
     pub fn select(&self) -> Vec<NodeId> {
@@ -201,14 +203,6 @@ impl<'a, G: Game<N>, A: Agent<G, N>, const N: usize> MCTS<'a, G, A, N> {
             .value()
     }
 
-    pub fn search(&mut self, search_steps: usize) {
-        for _ in 0..search_steps {
-            let node_chain = self.select();
-            let value = self.expand(*node_chain.last().unwrap());
-            self.backup(node_chain, value);
-        }
-    }
-
     /// Mixes Dirichlet noise into the priors of the root's children, so that search
     /// also tries moves the agent considers unlikely. The root must be expanded.
     pub fn add_root_noise<R: Rng>(&mut self, alpha: f32, epsilon: f32, rng: &mut R) {
@@ -226,7 +220,7 @@ impl<'a, G: Game<N>, A: Agent<G, N>, const N: usize> MCTS<'a, G, A, N> {
         }
     }
 
-    pub fn from_root_game_state(root_game_state: G, agent: &'a mut A) -> Self {
+    pub fn from_root_game_state(root_game_state: G) -> Self {
         Self {
             tree: MCTSTree::new(GameNode::new(
                 0.0,
@@ -235,13 +229,47 @@ impl<'a, G: Game<N>, A: Agent<G, N>, const N: usize> MCTS<'a, G, A, N> {
                 None,
             )),
             c_puct: 1.,
-            agent,
+        }
+    }
+}
+
+/// Runs `search_steps` steps of search on every tree. The trees are independent, but
+/// advance together so that the agent can evaluate one leaf from each in a batch.
+pub fn search<G: Game<N>, A: Agent<G, N>, const N: usize>(
+    trees: &mut [MCTS<G, N>],
+    agent: &mut A,
+    search_steps: usize,
+) {
+    for _ in 0..search_steps {
+        let mut leaves = Vec::with_capacity(trees.len());
+        let mut leaf_games = Vec::with_capacity(trees.len());
+        for (i, tree) in trees.iter_mut().enumerate() {
+            let node_chain = tree.select();
+            let leaf_id = *node_chain.last().unwrap();
+            if let Some(value) = tree.expand_terminal(leaf_id) {
+                tree.backup(node_chain, value);
+            } else {
+                leaf_games.push(tree.tree.get(leaf_id).unwrap().value().game_state);
+                leaves.push((i, node_chain));
+            }
+        }
+        if leaves.is_empty() {
+            continue;
+        }
+
+        let evaluations = tch::no_grad(|| agent.eval_games(&leaf_games));
+        assert_eq!(evaluations.len(), leaves.len());
+        for ((i, node_chain), (policy, value)) in leaves.into_iter().zip(evaluations) {
+            let value = trees[i].expand(*node_chain.last().unwrap(), &policy, value);
+            trees[i].backup(node_chain, value);
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct SelfPlayConfig {
+    /// Games each thread plays at once, evaluating their positions together
+    pub games_per_thread: usize,
     pub search_steps: usize,
     /// For this many moves at the start of a game, sample the move in proportion to
     /// its visit count. After that, always play the most visited move.
@@ -252,41 +280,72 @@ pub struct SelfPlayConfig {
     pub dirichlet_epsilon: f32,
 }
 
-fn play_game<G: Game<N>, A: Agent<G, N>, const N: usize>(
-    agent: &mut A,
-    config: &SelfPlayConfig,
-) -> ReplayBuffer<G, N> {
-    let mut rng = rand::thread_rng();
-    let mut games = vec![G::default()];
-    let mut policies = Vec::<RawPolicy<N>>::new();
-    let final_value: f32 = loop {
-        let mut mcts = MCTS::<G, A, N>::from_root_game_state(*games.last().unwrap(), agent);
-        // The first step expands the root
-        mcts.search(1);
-        if config.dirichlet_epsilon > 0.0 {
-            mcts.add_root_noise(config.dirichlet_alpha, config.dirichlet_epsilon, &mut rng);
-        }
-        mcts.search(config.search_steps.saturating_sub(1));
+struct GameInProgress<G: Game<N>, const N: usize> {
+    /// Positions so far, and the search policy for each one a move was played from
+    games: Vec<G>,
+    policies: Vec<RawPolicy<N>>,
+    final_value: Option<f32>,
+}
 
+impl<G: Game<N>, const N: usize> GameInProgress<G, N> {
+    fn new() -> Self {
+        Self {
+            games: vec![G::default()],
+            policies: Vec::new(),
+            final_value: None,
+        }
+    }
+
+    /// Plays a move, using the finished search of the latest position.
+    fn play_move<R: Rng>(&mut self, mcts: &MCTS<G, N>, temperature_moves: usize, rng: &mut R) {
         let (best_child, raw_policy) = mcts.select_best_child();
-        let next = if policies.len() < config.temperature_moves {
-            mcts.sample_child(&mut rng)
+        let next = if self.policies.len() < temperature_moves {
+            mcts.sample_child(rng)
         } else {
             best_child
         };
-        policies.push(raw_policy);
-
+        self.policies.push(raw_policy);
         if next.is_terminal() {
-            break next.game_state.status().into();
+            self.final_value = Some(next.game_state.status().into());
+        } else {
+            self.games.push(next.game_state);
         }
-        games.push(next.game_state);
-    };
-    // The last position is the winner's to move, and the sign alternates back from there
-    let mut values: Vec<f32> = (0..games.len())
-        .map(|i| if i % 2 == 0 { final_value } else { -final_value })
+    }
+
+    fn append_to(mut self, buffer: &mut ReplayBuffer<G, N>) {
+        let final_value = self.final_value.expect("Game isn't finished");
+        // The last position is the winner's to move, and the sign alternates back from there
+        let mut values: Vec<f32> = (0..self.games.len())
+            .map(|i| if i % 2 == 0 { final_value } else { -final_value })
+            .collect();
+        values.reverse();
+        buffer.append(&mut self.games, &mut values, &mut self.policies);
+    }
+}
+
+/// Plays one move in every game.
+fn play_moves<G: Game<N>, A: Agent<G, N>, R: Rng, const N: usize>(
+    games: &mut [GameInProgress<G, N>],
+    agent: &mut A,
+    config: &SelfPlayConfig,
+    rng: &mut R,
+) {
+    let mut trees: Vec<MCTS<G, N>> = games
+        .iter()
+        .map(|game| MCTS::from_root_game_state(*game.games.last().unwrap()))
         .collect();
-    values.reverse();
-    ReplayBuffer::new(games, values, policies)
+    // The first step expands the roots
+    search(&mut trees, agent, 1);
+    if config.dirichlet_epsilon > 0.0 {
+        for tree in &mut trees {
+            tree.add_root_noise(config.dirichlet_alpha, config.dirichlet_epsilon, rng);
+        }
+    }
+    search(&mut trees, agent, config.search_steps.saturating_sub(1));
+
+    for (game, tree) in games.iter_mut().zip(&trees) {
+        game.play_move(tree, config.temperature_moves, rng);
+    }
 }
 
 /// Plays `n_games` games of self-play, using one thread per agent in `agents`.
@@ -299,6 +358,7 @@ where
     G: Game<N> + Send,
     A: Agent<G, N> + Send,
 {
+    assert!(config.games_per_thread > 0);
     println!("Playing {} self-play games", n_games);
     let progress = ProgressBar::new(n_games as u64).with_style(
         ProgressStyle::with_template("[{elapsed_precise}] {bar:40} {pos}/{len} games").unwrap(),
@@ -313,11 +373,28 @@ where
             .map(|agent| {
                 let (progress, next_game) = (&progress, &next_game);
                 scope.spawn(move || {
+                    let mut rng = rand::thread_rng();
                     let mut buffer = ReplayBuffer::<G, N>::default();
-                    while next_game.fetch_add(1, Ordering::Relaxed) < n_games {
-                        let mut game = play_game(agent, config);
-                        buffer.append(&mut game.games, &mut game.values, &mut game.policies);
-                        progress.inc(1);
+                    let mut games = Vec::<GameInProgress<G, N>>::new();
+                    loop {
+                        // Replace finished games to keep the batch full
+                        while games.len() < config.games_per_thread
+                            && next_game.fetch_add(1, Ordering::Relaxed) < n_games
+                        {
+                            games.push(GameInProgress::new());
+                        }
+                        if games.is_empty() {
+                            break;
+                        }
+                        play_moves(&mut games, agent, config, &mut rng);
+
+                        let (finished, unfinished): (Vec<_>, Vec<_>) =
+                            games.into_iter().partition(|game| game.final_value.is_some());
+                        games = unfinished;
+                        for game in finished {
+                            game.append_to(&mut buffer);
+                            progress.inc(1);
+                        }
                     }
                     buffer
                 })

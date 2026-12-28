@@ -3,7 +3,7 @@ use std::thread;
 
 use crate::{
     game::{Game, GameStatus, Player},
-    mcts::MCTS,
+    mcts::{search, MCTS},
     policy::Agent,
 };
 use indicatif::{ProgressBar, ProgressStyle};
@@ -32,6 +32,8 @@ pub struct EvaluationConfig {
     /// without these every game between two networks would be the same.
     pub opening_moves: usize,
     pub search_steps: usize,
+    /// Openings each thread plays at once, evaluating their positions together
+    pub openings_per_thread: usize,
 }
 
 fn random_opening<G: Game<N>, const N: usize>(n_moves: usize) -> G {
@@ -49,14 +51,37 @@ fn random_opening<G: Game<N>, const N: usize>(n_moves: usize) -> G {
     }
 }
 
-fn best_move<G: Game<N>, A: Agent<G, N>, const N: usize>(
-    game: G,
+/// Plays the agent's preferred move in every game that `is_agents_turn` picks out.
+fn play_moves<G: Game<N>, A: Agent<G, N>, const N: usize>(
+    games: &mut [MatchGame<G, N>],
+    is_agents_turn: impl Fn(&MatchGame<G, N>) -> bool,
     agent: &mut A,
     search_steps: usize,
-) -> G {
-    let mut mcts = MCTS::<G, A, N>::from_root_game_state(game, agent);
-    mcts.search(search_steps);
-    mcts.select_best_child().0.game_state
+) {
+    let mut to_play: Vec<_> = games.iter_mut().filter(|game| is_agents_turn(game)).collect();
+    let mut trees: Vec<MCTS<G, N>> = to_play
+        .iter()
+        .map(|game| MCTS::from_root_game_state(game.state))
+        .collect();
+    search(&mut trees, agent, search_steps);
+    for (game, tree) in to_play.iter_mut().zip(&trees) {
+        game.state = tree.select_best_child().0.game_state;
+    }
+}
+
+struct MatchGame<G: Game<N>, const N: usize> {
+    state: G,
+    agent1_side: G::Player,
+}
+
+impl<G: Game<N>, const N: usize> MatchGame<G, N> {
+    /// Whether it is agent 1's turn, or None if the game is over.
+    fn agent1_to_move(&self) -> Option<bool> {
+        match self.state.status() {
+            GameStatus::InProgress { player } => Some(*player == self.agent1_side),
+            _ => None,
+        }
+    }
 }
 
 /// Plays agent 1 against agent 2, using one thread per pair in `agent_pairs`.
@@ -69,6 +94,7 @@ where
     A1: Agent<G, N> + Send,
     A2: Agent<G, N> + Send,
 {
+    assert!(config.openings_per_thread > 0);
     let progress = ProgressBar::new(2 * config.n_openings as u64).with_style(
         ProgressStyle::with_template("[{elapsed_precise}] {bar:40} {pos}/{len} games").unwrap(),
     );
@@ -82,35 +108,35 @@ where
                 let (progress, next_opening) = (&progress, &next_opening);
                 scope.spawn(move || {
                     let mut results = EvaluationResults::default();
-                    while next_opening.fetch_add(1, Ordering::Relaxed) < config.n_openings {
-                        let opening: G = random_opening(config.opening_moves);
-                        for agent1_side in G::Player::PLAYERS {
-                            let mut game = opening;
-                            loop {
-                                match *game.status() {
-                                    GameStatus::InProgress { player } => {
-                                        game = if player == agent1_side {
-                                            best_move(game, agent1, config.search_steps)
-                                        } else {
-                                            best_move(game, agent2, config.search_steps)
-                                        };
-                                    }
-                                    GameStatus::Draw => {
-                                        results.draws += 1;
-                                        break;
-                                    }
-                                    GameStatus::Won { player } => {
-                                        if player == agent1_side {
-                                            results.agent1_wins += 1;
-                                        } else {
-                                            results.agent2_wins += 1;
-                                        }
-                                        break;
-                                    }
+                    let mut games = Vec::<MatchGame<G, N>>::new();
+                    loop {
+                        while games.len() + 2 <= 2 * config.openings_per_thread
+                            && next_opening.fetch_add(1, Ordering::Relaxed) < config.n_openings
+                        {
+                            let state = random_opening(config.opening_moves);
+                            for agent1_side in G::Player::PLAYERS {
+                                games.push(MatchGame { state, agent1_side });
+                            }
+                        }
+                        if games.is_empty() {
+                            break;
+                        }
+                        let steps = config.search_steps;
+                        play_moves(&mut games, |g| g.agent1_to_move() == Some(true), agent1, steps);
+                        play_moves(&mut games, |g| g.agent1_to_move() == Some(false), agent2, steps);
+
+                        games.retain(|game| {
+                            match *game.state.status() {
+                                GameStatus::InProgress { .. } => return true,
+                                GameStatus::Draw => results.draws += 1,
+                                GameStatus::Won { player } if player == game.agent1_side => {
+                                    results.agent1_wins += 1
                                 }
+                                GameStatus::Won { .. } => results.agent2_wins += 1,
                             }
                             progress.inc(1);
-                        }
+                            false
+                        });
                     }
                     results
                 })

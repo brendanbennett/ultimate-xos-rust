@@ -91,6 +91,12 @@ impl<const N: usize> Deref for RawPolicy<N> {
 pub trait Agent<G: Game<N>, const N: usize> {
     fn eval_game(&mut self, game: &G) -> (RawPolicy<N>, f32);
     fn eval_features(&mut self, features: &Tensor) -> (RawPolicy<N>, f32);
+
+    /// Evaluates several games, in order. Agents that can do this in one go should
+    /// override it, as search spends most of its time here.
+    fn eval_games(&mut self, games: &[G]) -> Vec<(RawPolicy<N>, f32)> {
+        games.iter().map(|game| self.eval_game(game)).collect()
+    }
 }
 
 pub trait NNAgent<G: Game<N>, const N:usize>: Agent<G, N> {

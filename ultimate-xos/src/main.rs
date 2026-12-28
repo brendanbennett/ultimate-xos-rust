@@ -37,6 +37,7 @@ const LEARNING_RATE: f64 = 1e-3;
 const PROMOTION_SCORE: f32 = 0.55;
 
 const SELF_PLAY: SelfPlayConfig = SelfPlayConfig {
+    games_per_thread: 64,
     search_steps: 200,
     temperature_moves: 12,
     dirichlet_alpha: 1.0,
@@ -46,6 +47,7 @@ const EVALUATION: EvaluationConfig = EvaluationConfig {
     n_openings: 100,
     opening_moves: 4,
     search_steps: 100,
+    openings_per_thread: 8,
 };
 
 fn n_threads() -> usize {
@@ -171,7 +173,11 @@ mod benchmarks {
 }
 
 #[cfg(test)]
-use sigmazero::{game::Game, mcts::MCTS, policy::RawPolicy};
+use sigmazero::{
+    game::{Game, GameStatus},
+    mcts::{search, MCTS},
+    policy::RawPolicy,
+};
 
 #[test]
 fn test_model_save() {
@@ -208,9 +214,11 @@ impl Agent<XOGame, 81> for FixedValueAgent {
 #[test]
 fn test_leaf_value_is_for_player_who_moved() {
     let mut agent = FixedValueAgent(0.5);
-    let mut mcts = MCTS::<XOGame, _, 81>::from_root_game_state(XOGame::default(), &mut agent);
+    let game = XOGame::default();
+    let (policy, value) = agent.eval_game(&game);
+    let mut mcts = MCTS::<XOGame, 81>::from_root_game_state(game);
     let leaf = *mcts.select().last().unwrap();
-    assert_eq!(mcts.expand(leaf), -0.5);
+    assert_eq!(mcts.expand(leaf, &policy, value), -0.5);
 }
 
 #[test]
@@ -226,6 +234,7 @@ fn test_value_depends_on_position() {
 #[cfg(test)]
 fn play_two_games(temperature_moves: usize, dirichlet_epsilon: f32) -> Vec<String> {
     let config = SelfPlayConfig {
+        games_per_thread: 1,
         search_steps: 30,
         temperature_moves,
         dirichlet_alpha: 1.0,
@@ -268,10 +277,100 @@ fn test_training_updates_the_agent_in_place() {
 
 #[test]
 fn test_evaluation_plays_each_opening_from_both_sides() {
-    let config = EvaluationConfig { n_openings: 3, opening_moves: 4, search_steps: 10 };
+    let config = EvaluationConfig { n_openings: 3, opening_moves: 4, search_steps: 10, openings_per_thread: 2 };
     // Identical deterministic agents: swapping sides must give mirrored results
     let mut pairs = [(FixedValueAgent(0.0), FixedValueAgent(0.0))];
     let results = evaluate_agents::<XOGame, 81, _, _>(&mut pairs, &config);
     assert_eq!(results.agent1_wins + results.agent2_wins + results.draws, 6);
     assert_eq!(results.agent1_wins, results.agent2_wins);
+}
+
+#[cfg(test)]
+fn random_positions(n: usize) -> Vec<XOGame> {
+    use rand::seq::SliceRandom;
+    let mut rng = rand::thread_rng();
+    let mut positions = Vec::new();
+    while positions.len() < n {
+        let mut game = XOGame::default();
+        for _ in 0..positions.len() % 45 {
+            let position = *game.valid_moves().choose(&mut rng).unwrap();
+            game.take_turn(&position).unwrap();
+            if !matches!(game.status(), GameStatus::InProgress { .. }) {
+                break;
+            }
+        }
+        if matches!(game.status(), GameStatus::InProgress { .. }) {
+            positions.push(game);
+        }
+    }
+    positions
+}
+
+#[test]
+fn test_batched_evaluation_matches_single() {
+    let mut agent = XONNAgent::new(&nn::VarStore::new(Device::Cpu));
+    let games = random_positions(50);
+    let batched = agent.eval_games(&games);
+    assert_eq!(batched.len(), games.len());
+    for (game, (policy, value)) in games.iter().zip(batched) {
+        let (single_policy, single_value) = agent.eval_game(game);
+        assert!((value - single_value).abs() < 1e-5);
+        for (a, b) in policy.iter().zip(single_policy.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+}
+
+/// Gives every position its own arbitrary but repeatable policy and value.
+#[cfg(test)]
+struct HashAgent;
+
+#[cfg(test)]
+impl Agent<XOGame, 81> for HashAgent {
+    fn eval_game(&mut self, game: &XOGame) -> (RawPolicy<81>, f32) {
+        use rand::Rng;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        game.to_string().hash(&mut hasher);
+        let mut rng = StdRng::seed_from_u64(hasher.finish());
+        (RawPolicy::new([(); 81].map(|_| rng.gen())), rng.gen_range(-1.0..1.0))
+    }
+
+    fn eval_features(&mut self, _: &tch::Tensor) -> (RawPolicy<81>, f32) {
+        unimplemented!()
+    }
+}
+
+#[test]
+fn test_searching_trees_together_matches_separately() {
+    let new_tree = |game: &XOGame| MCTS::<XOGame, 81>::from_root_game_state(*game);
+    let games = random_positions(45);
+    let mut together: Vec<_> = games.iter().map(new_tree).collect();
+    search(&mut together, &mut HashAgent, 100);
+    for (game, tree) in games.iter().zip(&together) {
+        let mut alone = [new_tree(game)];
+        search(&mut alone, &mut HashAgent, 100);
+        assert_eq!(tree.select_best_child().1, alone[0].select_best_child().1);
+    }
+}
+
+#[test]
+fn test_self_play_games_are_complete() {
+    let config = SelfPlayConfig { games_per_thread: 3, search_steps: 10, ..SELF_PLAY };
+    let replay = self_play::<XOGame, _, 81>(&mut [HashAgent, HashAgent], 10, &config);
+    let starts: Vec<_> = (0..replay.len())
+        .filter(|&i| replay.games[i].valid_moves().len() == 81)
+        .collect();
+    assert_eq!(starts.len(), 10);
+    for (i, &start) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(replay.len());
+        // A win is worth 1 to the player making the last move, and a draw 0
+        let last = replay.values[end - 1];
+        assert!(last == 1.0 || last == 0.0);
+        for j in start..end {
+            let sign = if (end - 1 - j) % 2 == 0 { 1.0 } else { -1.0 };
+            assert_eq!(replay.values[j], sign * last);
+            assert!((replay.policies[j].iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        }
+    }
 }

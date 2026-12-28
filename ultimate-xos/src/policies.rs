@@ -76,15 +76,32 @@ impl Agent<XOGame, 81> for XONNAgent {
     }
 
     fn eval_features(&mut self, features: &Tensor) -> (RawPolicy<81>, f32) {
-        let (log_policy, value) = self.forward(&features.unsqueeze(0), false); // Reshape into a singleton batch
-        let policy: Vec<f32> = log_policy.exp().get(0).try_into().expect("Policy conversion from tensor to vec failed!");
-        let value = f32::try_from(value).expect("Value cast into f32 failed!");
-        assert_eq!(policy.len(), 81);
-        let policy_arr: [f32; 81] = policy.try_into().expect("Policy conversion from vec to array failed!");
+        self.eval_batch(&features.unsqueeze(0)).remove(0) // Reshape into a singleton batch
+    }
 
-        // debugging
-        // let policy_arr = [1.0; 81];
+    fn eval_games(&mut self, games: &[XOGame]) -> Vec<(RawPolicy<81>, f32)> {
+        let mut features = Vec::with_capacity(games.len() * XOGame::FEATURES_SIZE as usize);
+        for game in games {
+            game.write_features(&mut features);
+        }
+        let features = Tensor::from_slice(&features)
+            .reshape([games.len() as i64, 3, 9, 9])
+            .to_device(self.device);
+        self.eval_batch(&features)
+    }
+}
 
-        (RawPolicy::new(policy_arr), value)
+impl XONNAgent {
+    fn eval_batch(&self, features: &Tensor) -> Vec<(RawPolicy<81>, f32)> {
+        let (log_policy, value) = self.forward(features, false);
+        let policies = Vec::<f32>::try_from(log_policy.exp().flatten(0, -1))
+            .expect("Policy conversion from tensor to vec failed!");
+        let values = Vec::<f32>::try_from(value.flatten(0, -1))
+            .expect("Value conversion from tensor to vec failed!");
+        policies
+            .chunks_exact(81)
+            .map(|policy| RawPolicy::new(policy.try_into().unwrap()))
+            .zip(values)
+            .collect()
     }
 }
