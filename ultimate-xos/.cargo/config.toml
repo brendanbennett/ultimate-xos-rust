@@ -1,0 +1,4 @@
+# Use the libtorch from the pip install of torch in .venv (Python 3.11).
+# A LIBTORCH variable set in the shell takes priority over this.
+[env]
+LIBTORCH = { value = ".venv/lib/python3.11/site-packages/torch", relative = true }
