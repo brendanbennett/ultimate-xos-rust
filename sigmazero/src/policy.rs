@@ -40,7 +40,13 @@ impl<const N: usize> RawPolicy<{ N }> {
             .map(|p| self.0[Into::<usize>::into(*p)])
             .collect();
         let sum: f32 = probabilities.iter().sum();
-        probabilities = probabilities.into_iter().map(|p| p / sum).collect();
+        if sum > 0.0 {
+            probabilities.iter_mut().for_each(|p| *p /= sum);
+        } else {
+            // The agent gave every legal move zero probability
+            let uniform = 1.0 / probabilities.len() as f32;
+            probabilities.fill(uniform);
+        }
         Policy {
             positions,
             probabilities,

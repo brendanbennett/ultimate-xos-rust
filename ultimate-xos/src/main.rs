@@ -6,72 +6,157 @@ mod game;
 mod policies;
 mod small_board;
 
-use game::XOGame;
-use sigmazero::data::ReplayBufferTensorData;
-use sigmazero::evaluate::evaluate_agents;
-use sigmazero::learning::train_on_replay;
-use sigmazero::policy::{Agent, NNAgent};
-use sigmazero::{game::Game, mcts::self_play};
+use std::collections::VecDeque;
 use std::path::Path;
-use std::time::Instant;
-use tch::nn::{self, OptimizerConfig};
-use tch::Kind;
 
+use rand::{rngs::StdRng, SeedableRng};
+use sigmazero::data::{ReplayBuffer, ReplayBufferTensorData};
+use sigmazero::evaluate::{evaluate_agents, EvaluationConfig};
+use sigmazero::learning::train_on_replay;
+use sigmazero::mcts::{self_play, SelfPlayConfig};
+use sigmazero::policy::{Agent, NNAgent};
+use tch::nn::{self, OptimizerConfig};
+use tch::Device;
+
+use game::XOGame;
 use policies::{RandomAgent, XONNAgent};
 
-const TRAIN_DATA: &str = "random_games_train.ot";
-const TEST_DATA: &str = "random_games_test.ot";
+const DEVICE: Device = Device::Cpu;
+const CHECKPOINT: &str = "best.ot";
 
-/// Plays games with the random agent and saves them, augmented, to `path`.
-fn generate_new_games(path: &Path, n_games: usize) {
-    let rng = rand::thread_rng();
-    let mut agent = RandomAgent { rng };
+const DEFAULT_ITERATIONS: usize = 20;
+/// Games per iteration to train on, and extra ones to measure the test loss with
+const TRAIN_GAMES: usize = 400;
+const TEST_GAMES: usize = 40;
+/// Train on the games from this many of the latest iterations
+const WINDOW: usize = 5;
+const BATCH_SIZE: usize = 256;
+const EPOCHS: usize = 2;
+const LEARNING_RATE: f64 = 1e-3;
+/// Score the new network needs against the best one to replace it
+const PROMOTION_SCORE: f32 = 0.55;
 
-    let replay = self_play(&mut agent, n_games, 800, false);
-    let replay_augmented = replay.augmented();
+const SELF_PLAY: SelfPlayConfig = SelfPlayConfig {
+    search_steps: 200,
+    temperature_moves: 12,
+    dirichlet_alpha: 1.0,
+    dirichlet_epsilon: 0.25,
+};
+const EVALUATION: EvaluationConfig = EvaluationConfig {
+    n_openings: 100,
+    opening_moves: 4,
+    search_steps: 100,
+};
 
-    println!("Replay augmented from {} to {}", replay.len(), replay_augmented.len());
-
-    let replay_data: ReplayBufferTensorData = replay_augmented.into();
-    replay_data.save_to_file(path).unwrap();
+fn n_threads() -> usize {
+    // Leave a couple of cores free for everything else
+    std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1))
 }
 
-fn load_or_generate(path: &str, n_games: usize, device: tch::Device) -> ReplayBufferTensorData {
-    let path = Path::new(path);
-    if !path.exists() {
-        generate_new_games(path, n_games);
-    }
-    ReplayBufferTensorData::load_from_file(path, device).unwrap()
+fn random_agent() -> RandomAgent<StdRng> {
+    RandomAgent { rng: StdRng::from_entropy() }
 }
 
+/// Makes an independent copy of the network in `vs`, which can go to another thread.
+fn copy_agent(vs: &nn::VarStore) -> XONNAgent {
+    let mut copy = nn::VarStore::new(vs.device());
+    let agent = XONNAgent::new(&copy);
+    copy.copy(vs).expect("Copying the network failed");
+    agent
+}
+
+fn to_training_data(games: ReplayBuffer<XOGame, 81>) -> ReplayBufferTensorData {
+    let mut data: ReplayBufferTensorData = games.augmented().into();
+    data.to_device(DEVICE);
+    data
+}
+
+/// Self-play data for one iteration. Train and test sets come from separate games, so
+/// positions from one game (and their augmented copies) never end up on both sides.
+fn generate_data<A: Agent<XOGame, 81> + Send>(
+    agents: &mut [A],
+) -> (ReplayBufferTensorData, ReplayBufferTensorData) {
+    (
+        to_training_data(self_play(agents, TRAIN_GAMES, &SELF_PLAY)),
+        to_training_data(self_play(agents, TEST_GAMES, &SELF_PLAY)),
+    )
+}
+
+/// The RL loop. Each iteration:
+/// 1. the best network so far plays itself, with exploration;
+/// 2. the current network carries on training, on games from recent iterations;
+/// 3. if the current network beats the best one, it becomes the best and is saved.
+///
+/// Usage: `cargo run --release -- [iterations]`. Resumes from `best.ot` if it exists.
 fn main() {
-    let device = tch::Device::Cpu;
+    let iterations = std::env::args().nth(1).map_or(DEFAULT_ITERATIONS, |arg| {
+        arg.parse().expect("The number of iterations must be a whole number")
+    });
+    // Games run in parallel instead, so keep each network evaluation on one thread
+    tch::set_num_threads(1);
 
-    // Train and test sets come from separate games, so positions from one game (and
-    // their augmented copies) never end up on both sides.
-    let train_data = load_or_generate(TRAIN_DATA, 800, device);
-    let test_data = load_or_generate(TEST_DATA, 200, device);
-    println!("Cuda available: {:?}", tch::Cuda::is_available());
-    println!("Cudnn available: {}", tch::Cuda::cudnn_is_available());
-    
-    let batch_size = 32;
-    let epochs = 100;
-    let vs = nn::VarStore::new(device);
-    train_on_replay::<XONNAgent, XOGame, 81>(&vs, &train_data, &test_data, batch_size, epochs);
-    vs.save("model_0.ot".to_string()).expect("Save Failed");
+    let mut current_vs = nn::VarStore::new(DEVICE);
+    let current = XONNAgent::new(&current_vs);
+    let mut best_vs = nn::VarStore::new(DEVICE);
+    let _best = XONNAgent::new(&best_vs); // creates the variables in best_vs
 
-    // evaluation
-    let rng = rand::thread_rng();
-    let mut agent1 = RandomAgent { rng };
+    let resuming = Path::new(CHECKPOINT).exists();
+    if resuming {
+        println!("Resuming from {CHECKPOINT}");
+        current_vs.load(CHECKPOINT).expect("Model load failed");
+    }
+    best_vs.copy(&current_vs).unwrap();
 
-    let mut vs = nn::VarStore::new(device);
-    // Build the network first: load only fills variables that already exist
-    let mut agent2 = XONNAgent::new(&vs);
-    vs.load(&Path::new("./model_0.ot"))
-        .expect("Model load failed");
+    let mut opt = nn::Adam::default()
+        .build(&current_vs, LEARNING_RATE)
+        .expect("Optimiser initialisation failed!");
+    let mut window = VecDeque::new();
 
-    let evaluation_results = evaluate_agents(&mut agent1, &mut agent2, 40, 400, false);
-    println!("{:?}", evaluation_results);
+    for iteration in 1..=iterations {
+        println!("\n=== Iteration {iteration}/{iterations} ===");
+
+        // A new network knows nothing, so the first games come from the random agent
+        let (train_data, test_data) = if iteration == 1 && !resuming {
+            let mut agents: Vec<_> = (0..n_threads()).map(|_| random_agent()).collect();
+            generate_data(&mut agents)
+        } else {
+            let mut agents: Vec<_> = (0..n_threads()).map(|_| copy_agent(&best_vs)).collect();
+            generate_data(&mut agents)
+        };
+        window.push_back(train_data);
+        if window.len() > WINDOW {
+            window.pop_front();
+        }
+
+        train_on_replay::<XONNAgent, XOGame, 81>(
+            &current,
+            &mut opt,
+            &ReplayBufferTensorData::concat(&window),
+            &test_data,
+            BATCH_SIZE,
+            EPOCHS,
+        );
+
+        let mut pairs: Vec<_> = (0..n_threads())
+            .map(|_| (copy_agent(&current_vs), copy_agent(&best_vs)))
+            .collect();
+        let results = evaluate_agents(&mut pairs, &EVALUATION);
+        let score = results.agent1_score();
+        println!("Current vs best: score {score:.3} {results:?}");
+
+        if score >= PROMOTION_SCORE {
+            best_vs.copy(&current_vs).unwrap();
+            best_vs.save(CHECKPOINT).expect("Save Failed");
+            println!("New best network, saved to {CHECKPOINT}");
+
+            // A fixed opponent, to see progress across iterations
+            let mut pairs: Vec<_> = (0..n_threads())
+                .map(|_| (copy_agent(&best_vs), random_agent()))
+                .collect();
+            let results = evaluate_agents(&mut pairs, &EVALUATION);
+            println!("Best vs random agent: score {:.3} {results:?}", results.agent1_score());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -86,11 +171,11 @@ mod benchmarks {
 }
 
 #[cfg(test)]
-use sigmazero::{mcts::MCTS, policy::RawPolicy};
+use sigmazero::{game::Game, mcts::MCTS, policy::RawPolicy};
 
 #[test]
 fn test_model_save() {
-    let device = tch::Device::Cpu;
+    let device = Device::Cpu;
     let game = XOGame::default();
     let vs1 = nn::VarStore::new(device);
     let mut agent1 = XONNAgent::new(&vs1);
@@ -136,4 +221,57 @@ fn test_value_depends_on_position() {
     let mut moved = start;
     moved.take_turn(&40.into()).unwrap();
     assert_ne!(agent.eval_game(&start).1, agent.eval_game(&moved).1);
+}
+
+#[cfg(test)]
+fn play_two_games(temperature_moves: usize, dirichlet_epsilon: f32) -> Vec<String> {
+    let config = SelfPlayConfig {
+        search_steps: 30,
+        temperature_moves,
+        dirichlet_alpha: 1.0,
+        dirichlet_epsilon,
+    };
+    (0..2)
+        .map(|_| {
+            let replay = self_play::<XOGame, _, 81>(&mut [FixedValueAgent(0.0)], 1, &config);
+            replay.games.iter().map(|g| g.to_string()).collect()
+        })
+        .collect()
+}
+
+#[test]
+fn test_exploration_varies_games() {
+    let games = play_two_games(0, 0.0);
+    assert_eq!(games[0], games[1], "should be deterministic without exploration");
+    let games = play_two_games(12, 0.0);
+    assert_ne!(games[0], games[1], "sampling moves should vary the games");
+    let games = play_two_games(0, 0.25);
+    assert_ne!(games[0], games[1], "root noise should vary the games");
+}
+
+#[test]
+fn test_training_updates_the_agent_in_place() {
+    let vs = nn::VarStore::new(Device::Cpu);
+    let mut agent = XONNAgent::new(&vs);
+    let mut before = copy_agent(&vs);
+    let game = XOGame::default();
+    assert_eq!(agent.eval_game(&game), before.eval_game(&game));
+
+    let config = SelfPlayConfig { search_steps: 10, ..SELF_PLAY };
+    let data = to_training_data(self_play(&mut [random_agent()], 1, &config));
+    let mut opt = nn::Adam::default().build(&vs, 1e-3).unwrap();
+    train_on_replay::<XONNAgent, XOGame, 81>(&agent, &mut opt, &data, &data, 32, 1);
+
+    assert_ne!(agent.eval_game(&game), before.eval_game(&game));
+    assert_eq!(vs.len(), 8, "training should not add variables");
+}
+
+#[test]
+fn test_evaluation_plays_each_opening_from_both_sides() {
+    let config = EvaluationConfig { n_openings: 3, opening_moves: 4, search_steps: 10 };
+    // Identical deterministic agents: swapping sides must give mirrored results
+    let mut pairs = [(FixedValueAgent(0.0), FixedValueAgent(0.0))];
+    let results = evaluate_agents::<XOGame, 81, _, _>(&mut pairs, &config);
+    assert_eq!(results.agent1_wins + results.agent2_wins + results.draws, 6);
+    assert_eq!(results.agent1_wins, results.agent2_wins);
 }

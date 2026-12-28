@@ -7,26 +7,22 @@ use crate::{
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use itertools::Itertools;
-use tch::nn::{self, OptimizerConfig, VarStore};
+use tch::nn::Optimizer;
 
+/// Trains `nn_agent` in place, so calling this again carries on from where it left off.
+/// `opt` must have been built from the agent's VarStore.
 pub fn train_on_replay<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
-    vs: &VarStore,
+    nn_agent: &A,
+    opt: &mut Optimizer,
     train_data: &ReplayBufferTensorData,
     test_data: &ReplayBufferTensorData,
     batch_size: usize,
     epochs: usize,
 ) {
-    // Start training NN
-    let mut nn_agent = A::new(&vs);
-    let device= vs.device();
-    for data in [train_data, test_data] {
-        if device != data.device() {
-            panic!("Agent device ({:?}) and replay device ({:?}) mismatch.", device, data.device());
-        }
+    let device = train_data.device();
+    if device != test_data.device() {
+        panic!("Train device ({:?}) and test device ({:?}) mismatch.", device, test_data.device());
     }
-    let mut opt = nn::Adam::default()
-        .build(&vs, 1e-3)
-        .expect("Optimiser initialisation failed!");
 
     let progress_bar = ProgressBar::new(epochs as u64);
     progress_bar.set_style(
@@ -34,21 +30,14 @@ pub fn train_on_replay<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
             .unwrap(),
     );
 
-    let train_batches = tch::data::Iter2::new(
-        &train_data.features,
-        &train_data.policy_value,
-        batch_size as i64,
-    ).collect::<Vec<_>>().len();
-    let mut temp_test_loader = tch::data::Iter2::new(
-        &test_data.features,
-        &test_data.policy_value,
-        batch_size as i64,
-    );
-    temp_test_loader.return_smaller_last_batch();
-    let test_batches = temp_test_loader.collect::<Vec<_>>().len();
+    // The last partial batch is dropped in training but not in testing
+    let train_batches = train_data.len() / batch_size;
+    let test_batches = test_data.len().div_ceil(batch_size);
+    assert!(train_batches > 0 && test_batches > 0, "Not enough data to train on");
     println!("Training for {} epochs on {} batches of {}...", epochs, train_batches, batch_size);
     let start = Instant::now();
-    for epoch in 0..epochs {
+    let mut losses = String::new();
+    for _ in 0..epochs {
         progress_bar.inc(1);
         let mut total_epoch_loss: [f64; 2] = [0.0, 0.0];
         let mut train_data_iterator = tch::data::Iter2::new(
@@ -102,15 +91,16 @@ pub fn train_on_replay<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
             total_epoch_loss_test[0] += policy_loss.double_value(&[]) as f64;
             total_epoch_loss_test[1] += value_loss.double_value(&[]) as f64;
         }
-        progress_bar.set_message(format!(
+        losses = format!(
             "Train - Policy loss: {:.4e}, Value loss: {:.4e} | Test - Policy loss: {:.4e}, Value loss: {:.4e}",
             total_epoch_loss[0] / (train_batches as f64),
             total_epoch_loss[1] / (train_batches as f64),
             total_epoch_loss_test[0] / (test_batches as f64),
             total_epoch_loss_test[1] / (test_batches as f64),
-        ));
-    };
+        );
+        progress_bar.set_message(losses.clone());
+    }
     progress_bar.finish();
     let duration = start.elapsed();
-    println!("Completed training in {:2}", duration.as_secs_f32());
+    println!("Completed training in {:.2} seconds\n{}", duration.as_secs_f32(), losses);
 }

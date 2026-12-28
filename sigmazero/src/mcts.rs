@@ -1,12 +1,17 @@
 use core::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::Instant;
 
 use crate::data::ReplayBuffer;
 use crate::game::{Game, GameStatus};
 use crate::policy::{Agent, RawPolicy};
 use ego_tree::{NodeId, NodeMut, NodeRef, Tree};
-use indicatif::{ProgressBar, ProgressIterator, ProgressStyle};
+use indicatif::{ProgressBar, ProgressStyle};
 use itertools::izip;
+use rand::seq::SliceRandom;
+use rand::Rng;
+use rand_distr::{Dirichlet, Distribution};
 
 pub struct GameNode<G: Game<N>, const N: usize> {
     num_visits: u32,
@@ -187,6 +192,40 @@ impl<'a, G: Game<N>, A: Agent<G, N>, const N: usize> MCTS<'a, G, A, N> {
         )
     }
 
+    /// Picks a child of the root with probability proportional to its visit count.
+    pub fn sample_child<R: Rng>(&self, rng: &mut R) -> &GameNode<G, N> {
+        let children: Vec<_> = self.tree.root().children().collect();
+        children
+            .choose_weighted(rng, |child| child.value().num_visits)
+            .expect("No visited children found!")
+            .value()
+    }
+
+    pub fn search(&mut self, search_steps: usize) {
+        for _ in 0..search_steps {
+            let node_chain = self.select();
+            let value = self.expand(*node_chain.last().unwrap());
+            self.backup(node_chain, value);
+        }
+    }
+
+    /// Mixes Dirichlet noise into the priors of the root's children, so that search
+    /// also tries moves the agent considers unlikely. The root must be expanded.
+    pub fn add_root_noise<R: Rng>(&mut self, alpha: f32, epsilon: f32, rng: &mut R) {
+        let child_ids: Vec<NodeId> = self.tree.root().children().map(|c| c.id()).collect();
+        if child_ids.len() < 2 {
+            return;
+        }
+        let noise = Dirichlet::new_with_size(alpha, child_ids.len())
+            .expect("Dirichlet alpha must be positive")
+            .sample(rng);
+        for (id, noise) in child_ids.into_iter().zip(noise) {
+            let mut child = self.tree.get_mut(id).unwrap();
+            let prior = &mut child.value().prior_prob;
+            *prior = (1.0 - epsilon) * *prior + epsilon * noise;
+        }
+    }
+
     pub fn from_root_game_state(root_game_state: G, agent: &'a mut A) -> Self {
         Self {
             tree: MCTSTree::new(GameNode::new(
@@ -201,68 +240,100 @@ impl<'a, G: Game<N>, A: Agent<G, N>, const N: usize> MCTS<'a, G, A, N> {
     }
 }
 
-pub fn self_play<G: Game<N>, A: Agent<G, N>, const N: usize>(
+#[derive(Debug, Clone)]
+pub struct SelfPlayConfig {
+    pub search_steps: usize,
+    /// For this many moves at the start of a game, sample the move in proportion to
+    /// its visit count. After that, always play the most visited move.
+    pub temperature_moves: usize,
+    /// Shape of the root noise: around 10 / (typical number of legal moves).
+    pub dirichlet_alpha: f32,
+    /// Share of the root priors that is noise. 0 turns noise off.
+    pub dirichlet_epsilon: f32,
+}
+
+fn play_game<G: Game<N>, A: Agent<G, N>, const N: usize>(
     agent: &mut A,
-    n_games: usize,
-    search_steps: usize,
-    show_games: bool,
+    config: &SelfPlayConfig,
 ) -> ReplayBuffer<G, N> {
-    let mut buffer = ReplayBuffer::default();
-    let progress_style = ProgressStyle::with_template("[{elapsed_precise}] {bar:40} {pos}/{len} games").unwrap();
-    println!("Playing {} self-play games", n_games);
-    let start = Instant::now();
-    for _ in (0..n_games).progress_with_style(progress_style).with_finish(indicatif::ProgressFinish::Abandon) {
-        let mut games = vec![G::default()];
-        let mut values = Vec::<f32>::new();
-        let mut policies = Vec::<RawPolicy<N>>::new();
-        loop {
-            let mut mcts =
-                MCTS::<G, A, N>::from_root_game_state(games.last().unwrap().clone(), agent);
-            // println!("{}", mcts.tree);
-            for _ in 0..search_steps {
-                let node_chain: Vec<NodeId> = mcts.select();
-                let value = mcts.expand(node_chain.last().copied().unwrap());
-                mcts.backup(node_chain, value);
-            }
-
-            // for child in mcts.tree.root().children() {
-            //     println!("{} has N={}", child.value().previous_action.clone().map_or("Root".to_string(), |p| p.to_string()), child.value().num_visits)
-            // }
-
-            let (best_child, raw_policy) = mcts.select_best_child();
-
-            if show_games {
-                print!("{esc}c", esc = 27 as char);
-                println!("{}", best_child.game_state);
-            }
-
-            policies.push(raw_policy);
-
-            if best_child.is_terminal() {
-                if show_games {
-                    println!("Result: {:?}", best_child.game_state.status());
-                }
-                let final_value: f32 = best_child.game_state.status().into();
-                for i in 0..games.len() {
-                    if i % 2 == 0 {
-                        values.push(final_value);
-                    } else {
-                        values.push(-final_value);
-                    }
-                }
-                values.reverse();
-                break;
-            }
-            games.push(best_child.game_state);
+    let mut rng = rand::thread_rng();
+    let mut games = vec![G::default()];
+    let mut policies = Vec::<RawPolicy<N>>::new();
+    let final_value: f32 = loop {
+        let mut mcts = MCTS::<G, A, N>::from_root_game_state(*games.last().unwrap(), agent);
+        // The first step expands the root
+        mcts.search(1);
+        if config.dirichlet_epsilon > 0.0 {
+            mcts.add_root_noise(config.dirichlet_alpha, config.dirichlet_epsilon, &mut rng);
         }
-        buffer.append(&mut games, &mut values, &mut policies);
-    }
-    let duration = start.elapsed();
+        mcts.search(config.search_steps.saturating_sub(1));
+
+        let (best_child, raw_policy) = mcts.select_best_child();
+        let next = if policies.len() < config.temperature_moves {
+            mcts.sample_child(&mut rng)
+        } else {
+            best_child
+        };
+        policies.push(raw_policy);
+
+        if next.is_terminal() {
+            break next.game_state.status().into();
+        }
+        games.push(next.game_state);
+    };
+    // The last position is the winner's to move, and the sign alternates back from there
+    let mut values: Vec<f32> = (0..games.len())
+        .map(|i| if i % 2 == 0 { final_value } else { -final_value })
+        .collect();
+    values.reverse();
+    ReplayBuffer::new(games, values, policies)
+}
+
+/// Plays `n_games` games of self-play, using one thread per agent in `agents`.
+pub fn self_play<G, A, const N: usize>(
+    agents: &mut [A],
+    n_games: usize,
+    config: &SelfPlayConfig,
+) -> ReplayBuffer<G, N>
+where
+    G: Game<N> + Send,
+    A: Agent<G, N> + Send,
+{
+    println!("Playing {} self-play games", n_games);
+    let progress = ProgressBar::new(n_games as u64).with_style(
+        ProgressStyle::with_template("[{elapsed_precise}] {bar:40} {pos}/{len} games").unwrap(),
+    );
+    let start = Instant::now();
+    let next_game = AtomicUsize::new(0);
+
+    let mut buffer = ReplayBuffer::default();
+    thread::scope(|scope| {
+        let workers: Vec<_> = agents
+            .iter_mut()
+            .map(|agent| {
+                let (progress, next_game) = (&progress, &next_game);
+                scope.spawn(move || {
+                    let mut buffer = ReplayBuffer::<G, N>::default();
+                    while next_game.fetch_add(1, Ordering::Relaxed) < n_games {
+                        let mut game = play_game(agent, config);
+                        buffer.append(&mut game.games, &mut game.values, &mut game.policies);
+                        progress.inc(1);
+                    }
+                    buffer
+                })
+            })
+            .collect();
+        for worker in workers {
+            let mut b = worker.join().expect("Self-play thread panicked");
+            buffer.append(&mut b.games, &mut b.values, &mut b.policies);
+        }
+    });
+    progress.abandon();
     println!(
         "generated {} Games with {} states in {:.2} seconds",
         n_games,
         buffer.len(),
-        duration.as_secs_f32()
+        start.elapsed().as_secs_f32()
     );
 
     buffer

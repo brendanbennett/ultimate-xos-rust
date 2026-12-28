@@ -120,6 +120,18 @@ impl<G: Game<N>, const N: usize> From<ReplayBuffer<G, N>> for ReplayBufferTensor
 }
 
 impl ReplayBufferTensorData {
+    /// Joins several data sets, which must be on the same device.
+    pub fn concat<'a>(parts: impl IntoIterator<Item = &'a Self>) -> Self {
+        let parts: Vec<&Self> = parts.into_iter().collect();
+        let features: Vec<&Tensor> = parts.iter().map(|p| &p.features).collect();
+        let policy_value: Vec<&Tensor> = parts.iter().map(|p| &p.policy_value).collect();
+        Self {
+            features: Tensor::cat(&features, 0),
+            policy_value: Tensor::cat(&policy_value, 0),
+            device: parts[0].device,
+        }
+    }
+
     pub fn save_to_file(&self, path: &Path) -> Result<(), TchError> {
         Tensor::save_multi(
             &[
