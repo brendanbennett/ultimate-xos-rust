@@ -26,7 +26,7 @@ const CHECKPOINT: &str = "best.ot";
 const DEFAULT_ITERATIONS: usize = 20;
 /// Games per iteration to train on, and extra ones to measure the test loss with
 const TRAIN_GAMES: usize = 800;
-const TEST_GAMES: usize = 40;
+const TEST_GAMES: usize = 200;
 /// Train on the games from this many of the latest iterations
 const WINDOW: usize = 5;
 const BATCH_SIZE: usize = 256;
