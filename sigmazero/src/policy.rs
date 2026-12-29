@@ -40,7 +40,13 @@ impl<const N: usize> RawPolicy<{ N }> {
             .map(|p| self.0[Into::<usize>::into(*p)])
             .collect();
         let sum: f32 = probabilities.iter().sum();
-        probabilities = probabilities.into_iter().map(|p| p / sum).collect();
+        if sum > 0.0 {
+            probabilities.iter_mut().for_each(|p| *p /= sum);
+        } else {
+            // The agent gave every legal move zero probability
+            let uniform = 1.0 / probabilities.len() as f32;
+            probabilities.fill(uniform);
+        }
         Policy {
             positions,
             probabilities,
@@ -85,9 +91,16 @@ impl<const N: usize> Deref for RawPolicy<N> {
 pub trait Agent<G: Game<N>, const N: usize> {
     fn eval_game(&mut self, game: &G) -> (RawPolicy<N>, f32);
     fn eval_features(&mut self, features: &Tensor) -> (RawPolicy<N>, f32);
+
+    /// Evaluates several games, in order. Agents that can do this in one go should
+    /// override it, as search spends most of its time here.
+    fn eval_games(&mut self, games: &[G]) -> Vec<(RawPolicy<N>, f32)> {
+        games.iter().map(|game| self.eval_game(game)).collect()
+    }
 }
 
 pub trait NNAgent<G: Game<N>, const N:usize>: Agent<G, N> {
     fn new(vs: &nn::VarStore) -> Self;
+    /// Returns (log policy, value in [-1, 1] for the player to move).
     fn forward(&self, xs: &Tensor, train: bool) -> (Tensor, Tensor);
 }

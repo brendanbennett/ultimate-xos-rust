@@ -23,8 +23,8 @@ impl Default for XOGame {
 }
 
 impl Game<81> for XOGame {
-    const FEATURES_SHAPE: &'static [i64] = &[3, 9, 9];
-    const FEATURES_SIZE: i64 = 3 * 9 * 9;
+    const FEATURES_SHAPE: &'static [i64] = &[6, 9, 9];
+    const FEATURES_SIZE: i64 = 6 * 9 * 9;
 
     type Player = XOPlayer;
     type Position = XOPosition;
@@ -72,22 +72,9 @@ impl Game<81> for XOGame {
     }
 
     fn features(&self) -> tch::Tensor {
-        let current_player = match self.status {
-            GameStatus::InProgress { player } => player,
-            _ => panic!("Features for completed game? In esta economia?"),
-        };
-        tch::Tensor::from_slice(
-            self.board
-                .features_for_player(current_player)
-                .iter()
-                .flatten()
-                .flatten()
-                .copied()
-                .collect::<Vec<_>>()
-                .as_slice(),
-        )
-        .reshape([3, 9, 9])
-        .to_dtype(tch::Kind::Float, false, false)
+        let mut features = Vec::with_capacity(Self::FEATURES_SIZE as usize);
+        self.write_features(&mut features);
+        tch::Tensor::from_slice(&features).reshape(Self::FEATURES_SHAPE)
     }
 
     fn augmented_with_raw_policy(&self, raw_policy: &RawPolicy<81>) -> (Vec<Self>, Vec<RawPolicy<81>>) {
@@ -103,6 +90,20 @@ impl Game<81> for XOGame {
 }
 
 impl XOGame {
+    pub fn board(&self) -> &MainBoard {
+        &self.board
+    }
+
+    /// Appends the features to a buffer, so that a batch of games can share one.
+    pub fn write_features(&self, buffer: &mut Vec<f32>) {
+        let current_player = match self.status {
+            GameStatus::InProgress { player } => player,
+            _ => panic!("Features for completed game? In esta economia?"),
+        };
+        let features = self.board.features_for_player(current_player);
+        buffer.extend(features.iter().flatten().flatten().map(|&x| x as f32));
+    }
+
     fn augment_raw_policy(raw_policy: &RawPolicy<81>) -> Vec<RawPolicy<81>>{
         let mut aug_policies = vec![raw_policy.clone()];
         for r in 1..4 {

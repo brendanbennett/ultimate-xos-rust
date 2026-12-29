@@ -4,7 +4,7 @@ use crate::{
     game::Game,
     policy::{self, RawPolicy},
 };
-use tch::{Device, IndexOp, Kind, TchError, Tensor};
+use tch::{Device, TchError, Tensor};
 
 #[derive(Clone, Debug)]
 pub struct ReplayBuffer<G: Game<N>, const N: usize> {
@@ -120,26 +120,16 @@ impl<G: Game<N>, const N: usize> From<ReplayBuffer<G, N>> for ReplayBufferTensor
 }
 
 impl ReplayBufferTensorData {
-    pub fn random_split(&self, fraction: f32) -> (Self, Self) {
-        let n = self.features.size()[0];
-        let left_split_length = (n as f32 * fraction).ceil() as i64;
-        let index = Tensor::randperm(n, (Kind::Int64, self.device));
-        let mut features = self.features.detach_copy();
-        let mut policy_value = self.policy_value.detach_copy();
-        features = features.index_select(0, &index);
-        policy_value = policy_value.index_select(0, &index);
-        (
-            Self {
-                features: features.i(..left_split_length),
-                policy_value: policy_value.i(..left_split_length),
-                device: self.device,
-            },
-            Self {
-                features: features.i(left_split_length..),
-                policy_value: policy_value.i(left_split_length..),
-                device: self.device,
-            },
-        )
+    /// Joins several data sets, which must be on the same device.
+    pub fn concat<'a>(parts: impl IntoIterator<Item = &'a Self>) -> Self {
+        let parts: Vec<&Self> = parts.into_iter().collect();
+        let features: Vec<&Tensor> = parts.iter().map(|p| &p.features).collect();
+        let policy_value: Vec<&Tensor> = parts.iter().map(|p| &p.policy_value).collect();
+        Self {
+            features: Tensor::cat(&features, 0),
+            policy_value: Tensor::cat(&policy_value, 0),
+            device: parts[0].device,
+        }
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), TchError> {

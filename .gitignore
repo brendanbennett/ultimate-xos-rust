@@ -1,3 +1,9 @@
 */target
 
 **.ot
+
+.venv/
+
+wandb/
+
+perf.data
