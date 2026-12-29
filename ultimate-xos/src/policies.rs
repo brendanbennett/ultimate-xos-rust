@@ -48,18 +48,15 @@ impl NNAgent<XOGame, 81> for XONNAgent {
         Self { conv1, fc1, fc2, fc3, device: vs.device() }
     }
 
-    fn forward(&self, xs: &Tensor, train: bool) -> (Tensor, Tensor) {
+    fn forward(&self, xs: &Tensor, _train: bool) -> (Tensor, Tensor) {
         let xs = xs
             .apply(&self.conv1)
             .relu()
             .flat_view()
-            .dropout(0.2, train)
             .apply(&self.fc1)
             .relu()
-            .dropout(0.2, train)
             .apply(&self.fc2)
             .relu()
-            .dropout(0.2, train)
             .apply(&self.fc3);
 
         let mut ts = xs.split_with_sizes(&[81, 1], -1);

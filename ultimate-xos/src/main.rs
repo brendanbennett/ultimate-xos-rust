@@ -36,6 +36,10 @@ const WINDOW: usize = 5;
 const BATCH_SIZE: usize = 256;
 const EPOCHS: usize = 1;
 const LEARNING_RATE: f64 = 1e-3;
+/// Used once progress stalls, and when resuming
+const FINE_TUNING_RATE: f64 = 1e-4;
+/// Iterations in a row without a new best network that count as a stall
+const STALL_ITERATIONS: usize = 3;
 /// Score the new network needs against the best one to replace it
 const PROMOTION_SCORE: f32 = 0.55;
 
@@ -82,6 +86,10 @@ fn copy_agent(vs: &nn::VarStore) -> XONNAgent {
     agent
 }
 
+fn optimiser(vs: &nn::VarStore, learning_rate: f64) -> nn::Optimizer {
+    nn::Adam::default().build(vs, learning_rate).expect("Optimiser initialisation failed!")
+}
+
 fn to_training_data(games: ReplayBuffer<XOGame, 81>, device: Device) -> ReplayBufferTensorData {
     let mut data: ReplayBufferTensorData = games.augmented().into();
     data.to_device(device);
@@ -113,6 +121,8 @@ fn run_config(iterations: usize, resuming: bool, device: Device) -> serde_json::
         "batch_size": BATCH_SIZE,
         "epochs": EPOCHS,
         "learning_rate": LEARNING_RATE,
+        "fine_tuning_rate": FINE_TUNING_RATE,
+        "stall_iterations": STALL_ITERATIONS,
         "promotion_score": PROMOTION_SCORE,
         "self_play": {
             "games_per_thread": SELF_PLAY.games_per_thread,
@@ -133,6 +143,9 @@ fn run_config(iterations: usize, resuming: bool, device: Device) -> serde_json::
 /// 1. the best network so far plays itself, with exploration;
 /// 2. the current network carries on training, on games from recent iterations;
 /// 3. if the current network beats the best one, it becomes the best and is saved.
+///
+/// When that hasn't happened for a few iterations, training goes back to the best network
+/// and carries on from there with a lower learning rate.
 ///
 /// Usage: `cargo run --release -- [iterations]`. Resumes from `best.ot` if it exists.
 /// Results are reported to wandb; set `WANDB_MODE=disabled` to turn that off.
@@ -159,9 +172,9 @@ fn main() {
     }
     best_vs.copy(&current_vs).unwrap();
 
-    let mut opt = nn::Adam::default()
-        .build(&current_vs, LEARNING_RATE)
-        .expect("Optimiser initialisation failed!");
+    let mut learning_rate = if resuming { FINE_TUNING_RATE } else { LEARNING_RATE };
+    let mut opt = optimiser(&current_vs, learning_rate);
+    let mut iterations_since_best = 0;
     let mut window = VecDeque::new();
     let mut wandb = WandbRun::start(run_config(iterations, resuming, device));
 
@@ -210,11 +223,13 @@ fn main() {
             "test/value_loss": losses.test_value,
             "evaluation/score_vs_best": score,
             "evaluation/promoted": promoted as u8,
+            "learning_rate": learning_rate,
             "time/self_play_seconds": self_play_seconds,
             "time/training_seconds": training_seconds,
         });
 
         if promoted {
+            iterations_since_best = 0;
             best_vs.copy(&current_vs).unwrap();
             best_vs.save(CHECKPOINT).expect("Save Failed");
             println!("New best network, saved to {CHECKPOINT}");
@@ -227,6 +242,14 @@ fn main() {
             let score = results.agent1_score();
             println!("Best vs random agent: score {score:.3} {results:?}");
             report["evaluation/score_vs_random"] = json!(score);
+        } else {
+            iterations_since_best += 1;
+            if iterations_since_best == STALL_ITERATIONS && learning_rate > FINE_TUNING_RATE {
+                learning_rate = FINE_TUNING_RATE;
+                println!("No progress, so going back to the best network with learning rate {learning_rate}");
+                current_vs.copy(&best_vs).unwrap();
+                opt = optimiser(&current_vs, learning_rate);
+            }
         }
 
         if let Some(run) = &mut wandb {
