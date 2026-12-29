@@ -268,7 +268,7 @@ pub fn search<G: Game<N>, A: Agent<G, N>, const N: usize>(
 
 #[derive(Debug, Clone)]
 pub struct SelfPlayConfig {
-    /// Games each thread plays at once, evaluating their positions together
+    /// Most games each thread plays at once, evaluating their positions together
     pub games_per_thread: usize,
     pub search_steps: usize,
     /// For this many moves at the start of a game, sample the move in proportion to
@@ -349,9 +349,11 @@ fn play_moves<G: Game<N>, A: Agent<G, N>, R: Rng, const N: usize>(
 }
 
 /// Plays `n_games` games of self-play, using one thread per agent in `agents`.
+/// `purpose` says what the games are for in the printed progress, such as "training".
 pub fn self_play<G, A, const N: usize>(
     agents: &mut [A],
     n_games: usize,
+    purpose: &str,
     config: &SelfPlayConfig,
 ) -> ReplayBuffer<G, N>
 where
@@ -359,7 +361,9 @@ where
     A: Agent<G, N> + Send,
 {
     assert!(config.games_per_thread > 0);
-    println!("Playing {} self-play games", n_games);
+    // Share the games out, so that a few threads don't take them all
+    let games_per_thread = config.games_per_thread.min(n_games.div_ceil(agents.len()));
+    println!("Playing {} {} games", n_games, purpose);
     let progress = ProgressBar::new(n_games as u64).with_style(
         ProgressStyle::with_template("[{elapsed_precise}] {bar:40} {pos}/{len} games").unwrap(),
     );
@@ -378,7 +382,7 @@ where
                     let mut games = Vec::<GameInProgress<G, N>>::new();
                     loop {
                         // Replace finished games to keep the batch full
-                        while games.len() < config.games_per_thread
+                        while games.len() < games_per_thread
                             && next_game.fetch_add(1, Ordering::Relaxed) < n_games
                         {
                             games.push(GameInProgress::new());
@@ -407,8 +411,9 @@ where
     });
     progress.abandon();
     println!(
-        "generated {} Games with {} states in {:.2} seconds",
+        "Generated {} {} games with {} states in {:.2} seconds",
         n_games,
+        purpose,
         buffer.len(),
         start.elapsed().as_secs_f32()
     );

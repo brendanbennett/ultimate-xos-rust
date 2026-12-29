@@ -28,9 +28,10 @@ use wandb::WandbRun;
 const CHECKPOINT: &str = "best.ot";
 
 const DEFAULT_ITERATIONS: usize = 20;
-/// Games per iteration to train on, and extra ones to measure the test loss with
-const TRAIN_GAMES: usize = 800;
-const TEST_GAMES: usize = 200;
+/// Games per iteration to train on, and extra ones to measure the test loss with.
+/// These share out evenly between 12 threads, as 64 and 16 games each.
+const TRAIN_GAMES: usize = 768;
+const TEST_GAMES: usize = 192;
 /// Train on the games from this many of the latest iterations
 const WINDOW: usize = 5;
 const BATCH_SIZE: usize = 256;
@@ -103,8 +104,8 @@ fn generate_data<A: Agent<XOGame, 81> + Send>(
     device: Device,
 ) -> (ReplayBufferTensorData, ReplayBufferTensorData) {
     (
-        to_training_data(self_play(agents, TRAIN_GAMES, &SELF_PLAY), device),
-        to_training_data(self_play(agents, TEST_GAMES, &SELF_PLAY), device),
+        to_training_data(self_play(agents, TRAIN_GAMES, "training", &SELF_PLAY), device),
+        to_training_data(self_play(agents, TEST_GAMES, "test", &SELF_PLAY), device),
     )
 }
 
@@ -339,7 +340,7 @@ fn play_two_games(temperature_moves: usize, dirichlet_epsilon: f32) -> Vec<Strin
     };
     (0..2)
         .map(|_| {
-            let replay = self_play::<XOGame, _, 81>(&mut [FixedValueAgent(0.0)], 1, &config);
+            let replay = self_play::<XOGame, _, 81>(&mut [FixedValueAgent(0.0)], 1, "test", &config);
             replay.games.iter().map(|g| g.to_string()).collect()
         })
         .collect()
@@ -363,7 +364,7 @@ fn test_training_updates_the_agent_in_place() {
     let game = XOGame::default();
 
     let config = SelfPlayConfig { search_steps: 10, ..SELF_PLAY };
-    let data = to_training_data(self_play(&mut [random_agent()], 1, &config), training_device());
+    let data = to_training_data(self_play(&mut [random_agent()], 1, "test", &config), training_device());
     let mut opt = nn::Adam::default().build(&vs, 1e-3).unwrap();
     train_on_replay::<XONNAgent, XOGame, 81>(&agent, &mut opt, &data, &data, 32, 1);
 
@@ -453,7 +454,7 @@ fn test_searching_trees_together_matches_separately() {
 #[test]
 fn test_self_play_games_are_complete() {
     let config = SelfPlayConfig { games_per_thread: 3, search_steps: 10, ..SELF_PLAY };
-    let replay = self_play::<XOGame, _, 81>(&mut [HashAgent, HashAgent], 10, &config);
+    let replay = self_play::<XOGame, _, 81>(&mut [HashAgent, HashAgent], 10, "test", &config);
     let starts: Vec<_> = (0..replay.len())
         .filter(|&i| replay.games[i].valid_moves().len() == 81)
         .collect();
@@ -475,7 +476,7 @@ fn test_self_play_games_are_complete() {
 fn test_training_device_matches_cpu() {
     // Trains the same network on the same data on both devices. Trivial without a GPU.
     let config = SelfPlayConfig { search_steps: 10, ..SELF_PLAY };
-    let replay = self_play(&mut [random_agent()], 2, &config);
+    let replay = self_play(&mut [random_agent()], 2, "test", &config);
     let start = nn::VarStore::new(Device::Cpu);
     let _agent = XONNAgent::new(&start);
     let game = XOGame::default();
