@@ -17,8 +17,8 @@ use serde_json::json;
 use sigmazero::data::{ReplayBuffer, ReplayBufferTensorData};
 use sigmazero::evaluate::{evaluate_agents, EvaluationConfig};
 use sigmazero::learning::train_on_replay;
-use sigmazero::mcts::{self_play, SelfPlayConfig};
 use sigmazero::policy::{Agent, NNAgent};
+use sigmazero::self_play::{self_play, SelfPlayConfig};
 use tch::nn::{self, OptimizerConfig};
 use tch::Device;
 

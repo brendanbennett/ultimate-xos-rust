@@ -1,0 +1,26 @@
+[package]
+name = "ultimate-xos-web"
+version = "0.1.0"
+edition = "2021"
+description = "The game, search and trained network, compiled to WebAssembly"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+colored = "2.1.0"
+rand = { version = "0.8.5", default-features = false, features = ["alloc", "small_rng"] }
+sigmazero = { version = "0.1.0", path = "../sigmazero", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[dev-dependencies]
+rand = "0.8.5"
+
+# The shared modules have code for libtorch, which this crate never turns on
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("torch"))'] }

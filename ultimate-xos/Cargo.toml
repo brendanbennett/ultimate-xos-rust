@@ -3,6 +3,11 @@ name = "ultimate-xos-rust"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# The web version shares some modules, but builds them without libtorch
+default = ["torch"]
+torch = ["sigmazero/torch"]
+
 [dependencies]
 colored = "2.1.0"
 ego-tree = "0.9.0"

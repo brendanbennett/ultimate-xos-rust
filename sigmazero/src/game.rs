@@ -94,6 +94,7 @@ pub trait Game<const N: usize>: Default + Clone + Copy + Display {
     fn valid_moves(&self) -> PositionList<Self::Position>;
     fn status(&self) -> &GameStatus<Self::Player>;
     fn displays(items: Vec<String>) -> impl Display;
+    #[cfg(feature = "torch")]
     fn features(&self) -> tch::Tensor;
     fn augmented_with_raw_policy(&self, raw_policy: &RawPolicy<N>) -> (Vec<Self>, Vec<RawPolicy<N>>);
 }

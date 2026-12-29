@@ -1,7 +1,7 @@
 use std::ops::Deref;
 
-use std::path::Path;
-use tch::{nn, Tensor, Device, TchError};
+#[cfg(feature = "torch")]
+use tch::{nn, Tensor};
 use colored::Colorize;
 
 use crate::game::{Game, PositionList};
@@ -53,6 +53,7 @@ impl<const N: usize> RawPolicy<{ N }> {
         }
     }
 
+    #[cfg(feature = "torch")]
     pub fn to_tensor(&self, shape: &[i64]) -> Tensor {
         Tensor::from_slice(&self.0).reshape(shape)
     }
@@ -90,6 +91,7 @@ impl<const N: usize> Deref for RawPolicy<N> {
 
 pub trait Agent<G: Game<N>, const N: usize> {
     fn eval_game(&mut self, game: &G) -> (RawPolicy<N>, f32);
+    #[cfg(feature = "torch")]
     fn eval_features(&mut self, features: &Tensor) -> (RawPolicy<N>, f32);
 
     /// Evaluates several games, in order. Agents that can do this in one go should
@@ -99,6 +101,7 @@ pub trait Agent<G: Game<N>, const N: usize> {
     }
 }
 
+#[cfg(feature = "torch")]
 pub trait NNAgent<G: Game<N>, const N:usize>: Agent<G, N> {
     fn new(vs: &nn::VarStore) -> Self;
     /// Returns (log policy, value in [-1, 1] for the player to move).

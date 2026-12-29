@@ -1,4 +1,5 @@
 use colored::Colorize;
+#[cfg(test)]
 use rand::seq::SliceRandom;
 use sigmazero::game::{Position, PositionList};
 use std::fmt;
@@ -379,6 +380,7 @@ impl fmt::Display for BoardDisplayer {
     }
 }
 
+#[cfg(test)]
 pub fn play_random_game() -> Option<XOPlayer> {
     let mut board = MainBoard::default();
     let mut rng = rand::thread_rng();

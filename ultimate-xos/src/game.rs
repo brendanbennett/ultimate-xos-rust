@@ -71,6 +71,7 @@ impl Game<81> for XOGame {
         BoardDisplayer::new(items)
     }
 
+    #[cfg(feature = "torch")]
     fn features(&self) -> tch::Tensor {
         let mut features = Vec::with_capacity(Self::FEATURES_SIZE as usize);
         self.write_features(&mut features);
@@ -145,8 +146,6 @@ impl fmt::Display for XOGame {
 
 #[cfg(test)]
 mod tests {
-    use crate::policies;
-
     use super::*;
 
     #[test]
