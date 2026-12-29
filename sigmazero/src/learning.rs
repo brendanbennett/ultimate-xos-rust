@@ -8,6 +8,15 @@ use crate::{
 use indicatif::{ProgressBar, ProgressStyle};
 use tch::{nn::Optimizer, Kind, Tensor};
 
+/// Average losses over an epoch.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Losses {
+    pub train_policy: f64,
+    pub train_value: f64,
+    pub test_policy: f64,
+    pub test_value: f64,
+}
+
 /// Policy and value losses for a batch, averaged over its positions.
 fn batch_losses<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
     nn_agent: &A,
@@ -25,7 +34,7 @@ fn batch_losses<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
 }
 
 /// Trains `nn_agent` in place, so calling this again carries on from where it left off.
-/// `opt` must have been built from the agent's VarStore.
+/// `opt` must have been built from the agent's VarStore. Returns the last epoch's losses.
 pub fn train_on_replay<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
     nn_agent: &A,
     opt: &mut Optimizer,
@@ -33,7 +42,7 @@ pub fn train_on_replay<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
     test_data: &ReplayBufferTensorData,
     batch_size: usize,
     epochs: usize,
-) {
+) -> Losses {
     let device = train_data.device();
     if device != test_data.device() {
         panic!("Train device ({:?}) and test device ({:?}) mismatch.", device, test_data.device());
@@ -51,7 +60,8 @@ pub fn train_on_replay<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
     assert!(train_batches > 0 && test_batches > 0, "Not enough data to train on");
     println!("Training for {} epochs on {} batches of {}...", epochs, train_batches, batch_size);
     let start = Instant::now();
-    let mut losses = String::new();
+    let mut losses = Losses::default();
+    let mut summary = String::new();
     let zero = || Tensor::zeros([], (Kind::Float, device));
     for _ in 0..epochs {
         progress_bar.inc(1);
@@ -87,16 +97,20 @@ pub fn train_on_replay<A: NNAgent<G, N>, G: Game<N>, const N: usize>(
             test_loss[0] += policy_loss;
             test_loss[1] += value_loss;
         }
-        losses = format!(
+        losses = Losses {
+            train_policy: train_loss[0].double_value(&[]) / (train_batches as f64),
+            train_value: train_loss[1].double_value(&[]) / (train_batches as f64),
+            test_policy: test_loss[0].double_value(&[]) / (test_batches as f64),
+            test_value: test_loss[1].double_value(&[]) / (test_batches as f64),
+        };
+        summary = format!(
             "Train - Policy loss: {:.4e}, Value loss: {:.4e} | Test - Policy loss: {:.4e}, Value loss: {:.4e}",
-            train_loss[0].double_value(&[]) / (train_batches as f64),
-            train_loss[1].double_value(&[]) / (train_batches as f64),
-            test_loss[0].double_value(&[]) / (test_batches as f64),
-            test_loss[1].double_value(&[]) / (test_batches as f64),
+            losses.train_policy, losses.train_value, losses.test_policy, losses.test_value,
         );
-        progress_bar.set_message(losses.clone());
+        progress_bar.set_message(summary.clone());
     }
     progress_bar.finish();
     let duration = start.elapsed();
-    println!("Completed training in {:.2} seconds\n{}", duration.as_secs_f32(), losses);
+    println!("Completed training in {:.2} seconds\n{}", duration.as_secs_f32(), summary);
+    losses
 }

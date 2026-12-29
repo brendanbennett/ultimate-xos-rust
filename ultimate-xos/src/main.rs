@@ -5,11 +5,14 @@ mod board;
 mod game;
 mod policies;
 mod small_board;
+mod wandb;
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::time::Instant;
 
 use rand::{rngs::StdRng, SeedableRng};
+use serde_json::json;
 use sigmazero::data::{ReplayBuffer, ReplayBufferTensorData};
 use sigmazero::evaluate::{evaluate_agents, EvaluationConfig};
 use sigmazero::learning::train_on_replay;
@@ -20,6 +23,7 @@ use tch::Device;
 
 use game::XOGame;
 use policies::{RandomAgent, XONNAgent};
+use wandb::WandbRun;
 
 const CHECKPOINT: &str = "best.ot";
 
@@ -96,12 +100,42 @@ fn generate_data<A: Agent<XOGame, 81> + Send>(
     )
 }
 
+/// The settings to record with a wandb run
+fn run_config(iterations: usize, resuming: bool, device: Device) -> serde_json::Value {
+    json!({
+        "iterations": iterations,
+        "resumed": resuming,
+        "device": format!("{device:?}"),
+        "threads": n_threads(),
+        "train_games": TRAIN_GAMES,
+        "test_games": TEST_GAMES,
+        "window": WINDOW,
+        "batch_size": BATCH_SIZE,
+        "epochs": EPOCHS,
+        "learning_rate": LEARNING_RATE,
+        "promotion_score": PROMOTION_SCORE,
+        "self_play": {
+            "games_per_thread": SELF_PLAY.games_per_thread,
+            "search_steps": SELF_PLAY.search_steps,
+            "temperature_moves": SELF_PLAY.temperature_moves,
+            "dirichlet_alpha": SELF_PLAY.dirichlet_alpha,
+            "dirichlet_epsilon": SELF_PLAY.dirichlet_epsilon,
+        },
+        "evaluation": {
+            "n_openings": EVALUATION.n_openings,
+            "opening_moves": EVALUATION.opening_moves,
+            "search_steps": EVALUATION.search_steps,
+        },
+    })
+}
+
 /// The RL loop. Each iteration:
 /// 1. the best network so far plays itself, with exploration;
 /// 2. the current network carries on training, on games from recent iterations;
 /// 3. if the current network beats the best one, it becomes the best and is saved.
 ///
 /// Usage: `cargo run --release -- [iterations]`. Resumes from `best.ot` if it exists.
+/// Results are reported to wandb; set `WANDB_MODE=disabled` to turn that off.
 fn main() {
     let iterations = std::env::args().nth(1).map_or(DEFAULT_ITERATIONS, |arg| {
         arg.parse().expect("The number of iterations must be a whole number")
@@ -129,10 +163,12 @@ fn main() {
         .build(&current_vs, LEARNING_RATE)
         .expect("Optimiser initialisation failed!");
     let mut window = VecDeque::new();
+    let mut wandb = WandbRun::start(run_config(iterations, resuming, device));
 
     for iteration in 1..=iterations {
         println!("\n=== Iteration {iteration}/{iterations} ===");
 
+        let start = Instant::now();
         // A new network knows nothing, so the first games come from the random agent
         let (train_data, test_data) = if iteration == 1 && !resuming {
             let mut agents: Vec<_> = (0..n_threads()).map(|_| random_agent()).collect();
@@ -141,12 +177,14 @@ fn main() {
             let mut agents: Vec<_> = (0..n_threads()).map(|_| copy_agent(&best_vs)).collect();
             generate_data(&mut agents, device)
         };
+        let self_play_seconds = start.elapsed().as_secs_f32();
         window.push_back(train_data);
         if window.len() > WINDOW {
             window.pop_front();
         }
 
-        train_on_replay::<XONNAgent, XOGame, 81>(
+        let start = Instant::now();
+        let losses = train_on_replay::<XONNAgent, XOGame, 81>(
             &current,
             &mut opt,
             &ReplayBufferTensorData::concat(&window),
@@ -154,6 +192,7 @@ fn main() {
             BATCH_SIZE,
             EPOCHS,
         );
+        let training_seconds = start.elapsed().as_secs_f32();
 
         let mut pairs: Vec<_> = (0..n_threads())
             .map(|_| (copy_agent(&current_vs), copy_agent(&best_vs)))
@@ -162,7 +201,20 @@ fn main() {
         let score = results.agent1_score();
         println!("Current vs best: score {score:.3} {results:?}");
 
-        if score >= PROMOTION_SCORE {
+        let promoted = score >= PROMOTION_SCORE;
+        let mut report = json!({
+            "iteration": iteration,
+            "train/policy_loss": losses.train_policy,
+            "train/value_loss": losses.train_value,
+            "test/policy_loss": losses.test_policy,
+            "test/value_loss": losses.test_value,
+            "evaluation/score_vs_best": score,
+            "evaluation/promoted": promoted as u8,
+            "time/self_play_seconds": self_play_seconds,
+            "time/training_seconds": training_seconds,
+        });
+
+        if promoted {
             best_vs.copy(&current_vs).unwrap();
             best_vs.save(CHECKPOINT).expect("Save Failed");
             println!("New best network, saved to {CHECKPOINT}");
@@ -172,7 +224,13 @@ fn main() {
                 .map(|_| (copy_agent(&best_vs), random_agent()))
                 .collect();
             let results = evaluate_agents(&mut pairs, &EVALUATION);
-            println!("Best vs random agent: score {:.3} {results:?}", results.agent1_score());
+            let score = results.agent1_score();
+            println!("Best vs random agent: score {score:.3} {results:?}");
+            report["evaluation/score_vs_random"] = json!(score);
+        }
+
+        if let Some(run) = &mut wandb {
+            run.log(report);
         }
     }
 }

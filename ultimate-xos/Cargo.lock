@@ -729,6 +729,7 @@ dependencies = [
  "indicatif",
  "itertools",
  "rand",
+ "serde_json",
  "sigmazero",
  "tch",
 ]
