@@ -295,12 +295,14 @@ fn test_model_save() {
     let vs1 = nn::VarStore::new(device);
     let mut agent1 = XONNAgent::new(&vs1);
     let eval1 = agent1.eval_game(&game);
-    vs1.save("model_test.ot".to_string()).expect("Save Failed");
+    let path = std::env::temp_dir().join(format!("model_test_{}.ot", std::process::id()));
+    vs1.save(&path).expect("Save Failed");
 
     let mut vs2 = nn::VarStore::new(device);
     let mut agent2 = XONNAgent::new(&vs2);
-    vs2.load(&Path::new("./model_test.ot"))
-        .expect("Model load failed");
+    let loaded = vs2.load(&path);
+    std::fs::remove_file(&path).expect("Couldn't remove the saved model");
+    loaded.expect("Model load failed");
     let eval2 = agent2.eval_game(&game);
 
     assert_eq!(eval1, eval2);

@@ -5,3 +5,5 @@
 .venv/
 
 wandb/
+
+perf.data
