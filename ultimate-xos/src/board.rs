@@ -131,6 +131,15 @@ impl MainBoard {
         self.board.winner()
     }
 
+    /// The winner of the small board that this cell is in
+    pub fn small_board_winner(&self, position: &XOPosition) -> Option<XOPlayer> {
+        self.board.get_cell(&position.large_pos())
+    }
+
+    pub fn last_move(&self) -> Option<XOPosition> {
+        self.last_move
+    }
+
     pub fn is_valid_move(&self, position: &XOPosition) -> bool {
         if !position.is_valid() {
             return false;

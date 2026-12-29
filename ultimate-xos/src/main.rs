@@ -3,6 +3,7 @@ extern crate test;
 
 mod board;
 mod game;
+mod play;
 mod policies;
 mod small_board;
 mod wandb;
@@ -150,8 +151,18 @@ fn run_config(iterations: usize, resuming: bool, device: Device) -> serde_json::
 ///
 /// Usage: `cargo run --release -- [iterations]`. Resumes from `best.ot` if it exists.
 /// Results are reported to wandb; set `WANDB_MODE=disabled` to turn that off.
+///
+/// To play against `best.ot` instead: `cargo run --release -- play [x|o] [search steps]`.
 fn main() {
-    let iterations = std::env::args().nth(1).map_or(DEFAULT_ITERATIONS, |arg| {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "play") {
+        if let Err(error) = play::run(&args[1..], CHECKPOINT) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let iterations = args.first().map_or(DEFAULT_ITERATIONS, |arg| {
         arg.parse().expect("The number of iterations must be a whole number")
     });
     // Games run in parallel instead, so keep each network evaluation on one thread

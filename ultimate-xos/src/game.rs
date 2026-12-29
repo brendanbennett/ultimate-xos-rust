@@ -90,6 +90,10 @@ impl Game<81> for XOGame {
 }
 
 impl XOGame {
+    pub fn board(&self) -> &MainBoard {
+        &self.board
+    }
+
     /// Appends the features to a buffer, so that a batch of games can share one.
     pub fn write_features(&self, buffer: &mut Vec<f32>) {
         let current_player = match self.status {
