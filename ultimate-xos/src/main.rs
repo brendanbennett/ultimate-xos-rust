@@ -119,7 +119,9 @@ fn main() {
     let resuming = Path::new(CHECKPOINT).exists();
     if resuming {
         println!("Resuming from {CHECKPOINT}");
-        current_vs.load(CHECKPOINT).expect("Model load failed");
+        current_vs.load(CHECKPOINT).expect(
+            "Couldn't load the checkpoint. If it is from an older version of the network, move it away",
+        );
     }
     best_vs.copy(&current_vs).unwrap();
 
@@ -416,5 +418,39 @@ fn test_training_device_matches_cpu() {
     assert!((value1 - value2).abs() < 1e-3, "{value1} {value2}");
     for (a, b) in policy1.iter().zip(policy2.iter()) {
         assert!((a - b).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn test_features_match_the_rules() {
+    for game in random_positions(200) {
+        // A policy that is 1 on legal moves, rotated and mirrored along with the board
+        let mut legal = [0.0; 81];
+        for position in game.valid_moves().iter() {
+            legal[usize::from(*position)] = 1.0;
+        }
+        let (games, legal) = game.augmented_with_raw_policy(&RawPolicy::new(legal));
+        for (game, legal) in games.iter().zip(legal) {
+            let mut features = Vec::new();
+            game.write_features(&mut features);
+            assert_eq!(features.len() as i64, XOGame::FEATURES_SIZE);
+            assert_eq!(features[5 * 81..], legal[..]);
+
+            // Work out the won boards from the pieces alone
+            for board in 0..9 {
+                let cells: Vec<usize> = (0..9)
+                    .map(|c| 9 * (board / 3 * 3 + c / 3) + board % 3 * 3 + c % 3)
+                    .collect();
+                for player in 0..2 {
+                    let has = |c: usize| features[player * 81 + cells[c]] == 1.0;
+                    let won = [[0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6]]
+                        .iter()
+                        .any(|line| line.iter().all(|&c| has(c)));
+                    for &cell in &cells {
+                        assert_eq!(features[(3 + player) * 81 + cell], won as u8 as f32);
+                    }
+                }
+            }
+        }
     }
 }

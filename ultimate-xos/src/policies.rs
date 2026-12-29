@@ -39,7 +39,7 @@ impl NNAgent<XOGame, 81> for XONNAgent {
     fn new(vs: &nn::VarStore) -> Self {
         const OUT_SIZE: i64 = 9 * 9 + 1;
         let root = &vs.root();
-        let conv1 = nn::conv2d(root, 3, 96, 3, nn::ConvConfig {
+        let conv1 = nn::conv2d(root, XOGame::FEATURES_SHAPE[0], 96, 3, nn::ConvConfig {
             stride: 3, .. Default::default()
         });
         let fc1 = nn::linear(root, 96*9, 512, Default::default());
@@ -85,7 +85,7 @@ impl Agent<XOGame, 81> for XONNAgent {
             game.write_features(&mut features);
         }
         let features = Tensor::from_slice(&features)
-            .reshape([games.len() as i64, 3, 9, 9])
+            .reshape([&[games.len() as i64], XOGame::FEATURES_SHAPE].concat())
             .to_device(self.device);
         self.eval_batch(&features)
     }

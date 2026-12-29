@@ -190,9 +190,10 @@ impl MainBoard {
         self.available_cells().len() == 0
     }
 
-    pub fn features_for_player(&self, player: XOPlayer) -> [[[i64; 9]; 9]; 3] {
-        // [current player, other player, last move]
-        let mut arr: [[[i64; 9]; 9]; 3] = [[[0; 9]; 9]; 3];
+    pub fn features_for_player(&self, player: XOPlayer) -> [[[i64; 9]; 9]; 6] {
+        // [current player, other player, last move,
+        //  small boards won by current player, by other player, legal moves]
+        let mut arr: [[[i64; 9]; 9]; 6] = [[[0; 9]; 9]; 6];
         for y in 0..9 {
             for x in 0..9 {
                 let cell = self.get_cell(&XOPosition::new(x, y));
@@ -206,7 +207,16 @@ impl MainBoard {
                     }
                     None => (),
                 }
+                // Mark every cell of a won small board
+                match self.board.get_cell(&XOPosition::new(x, y).large_pos()) {
+                    Some(p) if p == player => arr[3][y as usize][x as usize] = 1,
+                    Some(_) => arr[4][y as usize][x as usize] = 1,
+                    None => (),
+                }
             }
+        }
+        for position in self.valid_moves().iter() {
+            arr[5][position.y as usize][position.x as usize] = 1
         }
         if let Some(last_move) = self.last_move {
             arr[2][last_move.y as usize][last_move.x as usize] = 1
